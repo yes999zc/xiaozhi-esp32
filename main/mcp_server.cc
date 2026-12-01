@@ -275,9 +275,11 @@ void McpServer::AddUserOnlyTools() {
                 }
                 auto status_code = http->GetStatusCode();
                 if (!status_code) {
+                    http->Close();
                     return std::unexpected(status_code.error().ToString());
                 }
                 if (*status_code != 200) {
+                    http->Close();
                     return std::unexpected("Unexpected status code: " +
                                            std::to_string(*status_code));
                 }
@@ -301,6 +303,7 @@ void McpServer::AddUserOnlyTools() {
                 while (total_read < content_length) {
                     auto ret = http->Read(data.get() + total_read, content_length - total_read);
                     if (!ret) {
+                        http->Close();
                         return std::unexpected("Failed to download image: " + url);
                     }
                     if (*ret == 0) {
@@ -309,6 +312,11 @@ void McpServer::AddUserOnlyTools() {
                     total_read += *ret;
                 }
                 http->Close();
+                if (total_read != content_length) {
+                    return std::unexpected("Truncated image download (" +
+                                           std::to_string(total_read) + "/" +
+                                           std::to_string(content_length) + "): " + url);
+                }
 
                 auto image = std::make_unique<LvglAllocatedImage>(data.release(), total_read);
                 if (!image->IsValid()) {

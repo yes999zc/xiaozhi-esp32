@@ -224,6 +224,7 @@ public:
             }
             lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_event_cb_with_user_data(preview_image_, MediaTapCb, this);
             lv_obj_add_event_cb(preview_image_, MediaTapCb, LV_EVENT_CLICKED, this);
             lv_obj_move_foreground(preview_image_);
         }
@@ -3854,10 +3855,16 @@ private:
                 }
                 Settings settings("chd_esp_box3", true);
                 settings.SetString("screen_rotation", chd::RotationModeToString(mode));
+                int16_t ax = 0, ay = 0, az = 0;
+                const bool fresh_sample = (mode == chd::ScreenRotationMode::kAuto &&
+                                           imu_.ready() && imu_.ReadAccelMg(&ax, &ay, &az));
                 bool rotated = false;
                 {
                     std::lock_guard<std::mutex> lock(rotation_mutex_);
                     rotation_ctrl_.SetMode(mode);
+                    if (fresh_sample) {
+                        rotation_ctrl_.SeedFromAccel(ax, ay, az);
+                    }
                     rotated = rotation_ctrl_.rotated_180();
                 }
                 ApplyScreenRotation(rotated);

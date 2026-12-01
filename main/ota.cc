@@ -327,8 +327,11 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
     }
 
     size_t content_length = http->GetBodyLength();
-    if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
+    if (content_length == 0 || content_length > update_partition->size) {
+        ESP_LOGE(TAG, "Invalid firmware content length: %u (partition size: %u)",
+                 static_cast<unsigned>(content_length),
+                 static_cast<unsigned>(update_partition->size));
+        http->Close();
         return false;
     }
 
@@ -336,6 +339,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
     char* buffer = (char*)heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL);
     if (buffer == nullptr) {
         ESP_LOGE(TAG, "Failed to allocate buffer");
+        http->Close();
         return false;
     }
 
@@ -359,6 +363,12 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
             return false;
         }
         int n = *ret;
+        if (n < 0 || static_cast<size_t>(n) > content_length - total_read) {
+            ESP_LOGE(TAG, "Firmware stream exceeded declared content length (%u)",
+                     static_cast<unsigned>(content_length));
+            abort_ota();
+            return false;
+        }
 
         // Calculate speed and progress every second
         recent_read += n;
@@ -374,14 +384,13 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
             recent_read = 0;
         }
 
-        if (!image_header_checked) {
-            image_header.append(buffer, buffer_offset);
+        if (!image_header_checked && n > 0) {
+            image_header.append(buffer + (buffer_offset - n), n);
             if (image_header.size() >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)) {
                 esp_app_desc_t new_app_info;
                 memcpy(&new_app_info, image_header.data() + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(esp_app_desc_t));
 
                 if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
-                    esp_ota_abort(update_handle);
                     ESP_LOGE(TAG, "Failed to begin OTA");
                     http->Close();
                     heap_caps_free(buffer);
