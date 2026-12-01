@@ -8,6 +8,7 @@
 #include <esp_log.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
+#include <algorithm>
 #include <cstring>
 #include "assets/lang_config.h"
 
@@ -180,6 +181,12 @@ bool WebsocketProtocol::OpenAudioChannel() {
         } else {
             // Parse JSON data
             auto root = cJSON_ParseWithLength(data, len);
+            if (root == nullptr) {
+                const size_t preview = std::min<size_t>(len, 128);
+                ESP_LOGW(TAG, "Invalid JSON frame (%zu bytes): %.*s", len,
+                         static_cast<int>(preview), data);
+                return;
+            }
             auto type = cJSON_GetObjectItem(root, "type");
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
@@ -190,7 +197,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
                     }
                 }
             } else {
-                ESP_LOGE(TAG, "Missing message type, data: %s", std::string(data, len).c_str());
+                const size_t preview = std::min<size_t>(len, 128);
+                ESP_LOGE(TAG, "Missing message type (%zu bytes), data: %.*s", len,
+                         static_cast<int>(preview), data);
             }
             cJSON_Delete(root);
         }

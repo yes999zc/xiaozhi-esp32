@@ -13,7 +13,9 @@
 #include <ssid_manager.h>
 #include "button.h"
 #include "config.h"
+#include "icm42607.h"
 #include "lvgl_theme.h"
+#include <mutex>
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -317,6 +319,44 @@ public:
     // task-29: touch takes over from the BOOT button.
     void SetTapHandler(TapHandler handler) {
         tap_handler_ = std::move(handler);
+    }
+
+    // Rotate the display + LVGL touch coordinates by 0 or 180 deg in hardware
+    // via esp_lvgl_port's LV_EVENT_RESOLUTION_CHANGED handler (esp_lcd_panel_mirror).
+    bool SetRotated180(bool rotated) {
+        DisplayLockGuard lock(this);
+        if (display_ == nullptr) {
+            return false;
+        }
+        const lv_display_rotation_t target =
+            rotated ? LV_DISPLAY_ROTATION_180 : LV_DISPLAY_ROTATION_0;
+        if (lv_display_get_rotation(display_) == target) {
+            return false;
+        }
+        lv_display_set_rotation(display_, target);
+        if (lv_obj_t* scr = lv_screen_active(); scr != nullptr) {
+            lv_obj_invalidate(scr);
+        }
+        return true;
+    }
+
+    void StartRotationTimer(uint32_t period_ms, std::function<void()> cb) {
+        DisplayLockGuard lock(this);
+        rotation_poll_cb_ = std::move(cb);
+        if (rotation_timer_ != nullptr) {
+            lv_timer_delete(rotation_timer_);
+            rotation_timer_ = nullptr;
+        }
+        if (rotation_poll_cb_) {
+            rotation_timer_ = lv_timer_create(
+                [](lv_timer_t* t) {
+                    auto* self = static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t));
+                    if (self != nullptr && self->rotation_poll_cb_) {
+                        self->rotation_poll_cb_();
+                    }
+                },
+                period_ms, this);
+        }
     }
 
     // A tap counts only if it did not come from a swipe, and only if it landed on
@@ -2286,6 +2326,8 @@ public:
 private:
     ClickHandler click_handler_;
     TapHandler tap_handler_;
+    std::function<void()> rotation_poll_cb_;
+    lv_timer_t* rotation_timer_ = nullptr;
     uint32_t last_gesture_ms_ = 0;
     uint32_t face_reaction_index_ = 0;
     static constexpr uint32_t kTapAfterGestureGuardMs = 400;
@@ -2981,6 +3023,13 @@ private:
     Button boot_button_;
     Display* display_;
     CustomLcdDisplay* touch_display_;
+    esp_lcd_panel_handle_t panel_ = nullptr;
+    bool base_mirror_x_ = false;
+    bool base_mirror_y_ = false;
+    bool display_mode_portrait_ = false;
+    chd::Icm42607 imu_;
+    mutable std::mutex rotation_mutex_;
+    chd::ScreenRotationController rotation_ctrl_{chd::ScreenRotationController::Config{}};
     Esp32Camera* camera_;
     PowerManager* power_manager_;
     PowerSaveTimer* power_save_timer_;
@@ -3139,6 +3188,10 @@ private:
         esp_lcd_panel_swap_xy(panel, swap_xy);
         esp_lcd_panel_mirror(panel, mirror_x, mirror_y);
         esp_lcd_panel_disp_on_off(panel, true);
+        panel_ = panel;
+        base_mirror_x_ = mirror_x;
+        base_mirror_y_ = mirror_y;
+        display_mode_portrait_ = display_mode;
 
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
         // The official emote engine takes over the panel and its flush callback:
@@ -3595,6 +3648,95 @@ private:
         }
     }
 
+    void ApplyScreenRotation(bool rotated_180) {
+        if (touch_display_ != nullptr) {
+            if (touch_display_->SetRotated180(rotated_180)) {
+                ESP_LOGI("CHD_IMU", "applied LVGL+panel rotation=%d deg", rotated_180 ? 180 : 0);
+            }
+        } else if (panel_ != nullptr) {
+            esp_lcd_panel_mirror(panel_,
+                                 rotated_180 ? !base_mirror_x_ : base_mirror_x_,
+                                 rotated_180 ? !base_mirror_y_ : base_mirror_y_);
+            ESP_LOGI("CHD_IMU", "applied panel rotation=%d deg", rotated_180 ? 180 : 0);
+        }
+    }
+
+    void PollImuRotation() {
+        if (!imu_.ready()) {
+            return;
+        }
+        int16_t ax = 0, ay = 0, az = 0;
+        if (!imu_.ReadAccelMg(&ax, &ay, &az)) {
+            return;
+        }
+        bool changed = false;
+        bool rotated = false;
+        {
+            std::lock_guard<std::mutex> lock(rotation_mutex_);
+            changed = rotation_ctrl_.UpdateAccel(ax, ay, az);
+            rotated = rotation_ctrl_.rotated_180();
+        }
+        if (changed) {
+            ApplyScreenRotation(rotated);
+            ESP_LOGI("CHD_IMU", "auto-rotated screen -> %d deg (accel=%d,%d,%d mg)",
+                     rotated ? 180 : 0, ax, ay, az);
+        }
+    }
+
+    void InitializeRotation() {
+        chd::ScreenRotationController::Config cfg;
+        // Measured on CHD-ESP32-S3-BOX V2.0 (ICM-42607-P at 0x68, PCB rotation 270 deg):
+        // in landscape mode (display_mode=0), the chip's Y axis is screen-vertical
+        // (accel=(0, -999, 23) mg when standing in the 180 deg orientation, +1g when 0 deg).
+        // Portrait mode (display_mode=1) rotates the logical vertical axis by 90 deg -> X axis.
+        cfg.vertical_axis = display_mode_portrait_ ? chd::GravityAxis::kAxisX
+                                                   : chd::GravityAxis::kAxisY;
+        cfg.rotated180_when_positive = false;
+        cfg.tilt_threshold_mg = 500;
+        cfg.debounce_samples = 3;
+        cfg.default_rotated_180 = true;
+
+        Settings settings("chd_esp_box3", false);
+        const std::string saved = settings.GetString("screen_rotation", "auto");
+        chd::ScreenRotationMode mode = chd::ScreenRotationMode::kAuto;
+        chd::ParseRotationMode(saved, &mode);
+
+        const bool imu_ok = imu_.Init(i2c_bus_);
+        int16_t ax = 0, ay = 0, az = 0;
+        bool have_sample = false;
+        if (imu_ok) {
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                if (imu_.ReadAccelMg(&ax, &ay, &az)) {
+                    have_sample = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+
+        bool initial_rotated = true;
+        {
+            std::lock_guard<std::mutex> lock(rotation_mutex_);
+            rotation_ctrl_ = chd::ScreenRotationController(cfg);
+            rotation_ctrl_.SetMode(mode);
+            if (have_sample) {
+                rotation_ctrl_.SeedFromAccel(ax, ay, az);
+            }
+            initial_rotated = rotation_ctrl_.rotated_180();
+        }
+
+        ApplyScreenRotation(initial_rotated);
+        ESP_LOGI("CHD_IMU",
+                 "rotation init: mode=%s angle=%d imu=%d who=0x%02X sample=%d accel=(%d,%d,%d) mg",
+                 chd::RotationModeToString(mode), initial_rotated ? 180 : 0,
+                 imu_ok ? 1 : 0, static_cast<unsigned>(imu_.who_am_i()),
+                 have_sample ? 1 : 0, ax, ay, az);
+
+        if (imu_ok && touch_display_ != nullptr) {
+            touch_display_->StartRotationTimer(250, [this]() { PollImuRotation(); });
+        }
+    }
+
     void InitializePowerManager() {
         power_manager_ = new PowerManager(BAT_CHARGING_PIN);
         power_manager_->OnChargingStatusChanged([this](bool is_charging) {
@@ -3698,6 +3840,70 @@ private:
             }
         );
 
+        mcp_server.AddTool("self.screen.set_rotation",
+            "Set screen rotation mode immediately (persisted to NVS): "
+            "\"auto\" (gravity sensor 0/180 auto-rotate), \"0\" (normal), or \"180\" (upside-down).",
+            PropertyList({
+                Property("mode", kPropertyTypeString)
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                const auto raw_mode = properties["mode"].value<std::string>();
+                chd::ScreenRotationMode mode = chd::ScreenRotationMode::kAuto;
+                if (!chd::ParseRotationMode(raw_mode, &mode)) {
+                    return std::string("{\"ok\":false,\"error\":\"mode must be auto, 0, or 180\"}");
+                }
+                Settings settings("chd_esp_box3", true);
+                settings.SetString("screen_rotation", chd::RotationModeToString(mode));
+                bool rotated = false;
+                {
+                    std::lock_guard<std::mutex> lock(rotation_mutex_);
+                    rotation_ctrl_.SetMode(mode);
+                    rotated = rotation_ctrl_.rotated_180();
+                }
+                ApplyScreenRotation(rotated);
+                ESP_LOGI("CHD_IMU", "set_rotation mode=%s -> angle=%d",
+                         chd::RotationModeToString(mode), rotated ? 180 : 0);
+                char buf[160];
+                snprintf(buf, sizeof(buf),
+                         "{\"ok\":true,\"mode\":\"%s\",\"angle\":%d,\"imu_present\":%s}",
+                         chd::RotationModeToString(mode), rotated ? 180 : 0,
+                         imu_.ready() ? "true" : "false");
+                return std::string(buf);
+            }
+        );
+
+        mcp_server.AddTool("self.screen.get_rotation",
+            "Get current screen rotation mode, active angle (0 or 180), and ICM42607 IMU status.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                int16_t ax = 0, ay = 0, az = 0;
+                bool live = false;
+                if (imu_.ready()) {
+                    live = imu_.ReadAccelMg(&ax, &ay, &az);
+                }
+                chd::ScreenRotationMode mode = chd::ScreenRotationMode::kAuto;
+                int angle = 0;
+                {
+                    std::lock_guard<std::mutex> lock(rotation_mutex_);
+                    mode = rotation_ctrl_.mode();
+                    angle = rotation_ctrl_.angle();
+                    if (!live && rotation_ctrl_.has_accel()) {
+                        ax = rotation_ctrl_.last_ax_mg();
+                        ay = rotation_ctrl_.last_ay_mg();
+                        az = rotation_ctrl_.last_az_mg();
+                    }
+                }
+                char buf[220];
+                snprintf(buf, sizeof(buf),
+                         "{\"mode\":\"%s\",\"angle\":%d,\"imu_present\":%s,"
+                         "\"who_am_i\":%u,\"accel_mg\":[%d,%d,%d]}",
+                         chd::RotationModeToString(mode), angle,
+                         imu_.ready() ? "true" : "false",
+                         static_cast<unsigned>(imu_.who_am_i()), ax, ay, az);
+                return std::string(buf);
+            }
+        );
+
         mcp_server.AddTool("self.screen.set_view",
             "Phase B view: 0=A (7 logs), 1=B (6 cards), 2=C (8 logs).",
             PropertyList({Property("view", kPropertyTypeInteger, 0, 3)}),
@@ -3745,6 +3951,7 @@ public:
         InitializeDisplay();
         InitializePowerSaveTimer();
         InitializeTouch();
+        InitializeRotation();
         InitializeCamera();
         InitializePowerManager();
         InitializeTools();

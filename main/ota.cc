@@ -339,6 +339,15 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         return false;
     }
 
+    auto abort_ota = [&]() {
+        if (image_header_checked) {
+            esp_ota_abort(update_handle);
+            image_header_checked = false;
+        }
+        http->Close();
+        heap_caps_free(buffer);
+    };
+
     size_t buffer_offset = 0;  // Current data size in buffer
     size_t total_read = 0, recent_read = 0;
     auto last_calc_time = esp_timer_get_time();
@@ -346,7 +355,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
-            heap_caps_free(buffer);
+            abort_ota();
             return false;
         }
         int n = *ret;
@@ -374,6 +383,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
                 if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
                     esp_ota_abort(update_handle);
                     ESP_LOGE(TAG, "Failed to begin OTA");
+                    http->Close();
                     heap_caps_free(buffer);
                     return false;
                 }
@@ -385,12 +395,18 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
         // Write to flash when buffer is full (4KB) or it's the last chunk
         bool is_last_chunk = (n == 0);
-        if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
+        if (is_last_chunk && !image_header_checked) {
+            ESP_LOGE(TAG, "Firmware stream ended before image header (%u/%u bytes)",
+                     total_read, content_length);
+            abort_ota();
+            return false;
+        }
+        if (image_header_checked &&
+            (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0))) {
             auto err = esp_ota_write(update_handle, buffer, buffer_offset);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
-                esp_ota_abort(update_handle);
-                heap_caps_free(buffer);
+                abort_ota();
                 return false;
             }
 
@@ -400,6 +416,11 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         if (is_last_chunk) {
             break;
         }
+    }
+    if (total_read != content_length) {
+        ESP_LOGE(TAG, "Truncated firmware download (%u/%u bytes)", total_read, content_length);
+        abort_ota();
+        return false;
     }
     http->Close();
     heap_caps_free(buffer);

@@ -283,11 +283,18 @@ void McpServer::AddUserOnlyTools() {
                 }
 
                 size_t content_length = http->GetBodyLength();
+                constexpr size_t kMaxPreviewImageBytes = 2 * 1024 * 1024;
+                if (content_length == 0 || content_length > kMaxPreviewImageBytes) {
+                    http->Close();
+                    return std::unexpected("Invalid image size (" +
+                                           std::to_string(content_length) + " bytes): " + url);
+                }
                 using BufferPtr = std::unique_ptr<char, decltype(&heap_caps_free)>;
                 BufferPtr data(
                     static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT)),
                     heap_caps_free);
                 if (data == nullptr) {
+                    http->Close();
                     return std::unexpected("Failed to allocate memory for image: " + url);
                 }
                 size_t total_read = 0;
