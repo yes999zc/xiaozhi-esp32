@@ -14,6 +14,7 @@
 #include "button.h"
 #include "config.h"
 #include "icm42607.h"
+#include "server_link_ui.h"
 #include "lvgl_theme.h"
 #include <mutex>
 
@@ -1435,16 +1436,47 @@ public:
         }
     }
 
+    bool IsControlServerSynced() const {
+        return mute_ui_state_ == MuteUiState::kMuted ||
+               mute_ui_state_ == MuteUiState::kUnmuted ||
+               mute_ui_state_ == MuteUiState::kToggling;
+    }
+
+    chd::ServerLinkVisual CurrentServerLinkVisual() const {
+        const bool wifi_up = WifiManager::GetInstance().IsConnected();
+        const bool ws_up = Application::GetInstance().IsServerLinkUp();
+        return chd::ResolveServerLinkVisual(wifi_up, ws_up, IsControlServerSynced());
+    }
+
+    void UpdateServerLinkUi() {
+        const chd::ServerLinkVisual link_visual = CurrentServerLinkVisual();
+        if (hermes_avatar_ != nullptr && lv_obj_is_valid(hermes_avatar_)) {
+            const bool muted = mute_ui_state_ == MuteUiState::kMuted ||
+                               (mute_ui_state_ == MuteUiState::kFailed && mute_last_confirmed_);
+            lv_obj_set_style_opa(hermes_avatar_,
+                                 chd::ServerLinkAvatarOpacity(link_visual, muted), 0);
+        }
+        if (hermes_dot_ != nullptr && lv_obj_is_valid(hermes_dot_)) {
+            if (chd::ServerLinkDotBreathing(link_visual)) {
+                StartDotBreathing();
+            } else {
+                StopDotBreathing();
+            }
+            lv_obj_set_style_text_color(hermes_dot_,
+                                        lv_color_hex(chd::ServerLinkDotColor(link_visual)), 0);
+            if (hermes_state_ != nullptr && lv_obj_is_valid(hermes_state_)) {
+                lv_label_set_text(hermes_state_, chd::ServerLinkText(link_visual));
+                lv_obj_set_style_text_color(hermes_state_,
+                                            lv_color_hex(chd::ServerLinkTextColor(link_visual)), 0);
+            }
+        }
+    }
+
     void UpdateStatusLine() {
         if (status_line_ == nullptr || !lv_obj_is_valid(status_line_)) {
             return;
         }
-        const bool link = Application::GetInstance().IsServerLinkUp();
-        if (hermes_avatar_ != nullptr && lv_obj_is_valid(hermes_avatar_)) {
-            const bool muted = mute_ui_state_ == MuteUiState::kMuted ||
-                               (mute_ui_state_ == MuteUiState::kFailed && mute_last_confirmed_);
-            lv_obj_set_style_opa(hermes_avatar_, muted ? 77 : (link ? LV_OPA_COVER : 102), 0);
-        }
+        UpdateServerLinkUi();
         if (state_chip_ != nullptr && lv_obj_is_valid(state_chip_)) {
             const char* state_text = "空闲";
             switch (Application::GetInstance().GetDeviceState()) {
@@ -1464,21 +1496,6 @@ public:
             char tb[8];
             strftime(tb, sizeof(tb), "%H:%M", &tm_buf);
             lv_label_set_text(time_label_, tb);
-        }
-        if (hermes_dot_ != nullptr && lv_obj_is_valid(hermes_dot_)) {
-            if (link) {
-                StartDotBreathing();
-            } else {
-                StopDotBreathing();
-            }
-            lv_obj_set_style_text_color(hermes_dot_,
-                                        lv_color_hex(link ? 0x30D158 : 0x8A8F8D), 0);
-            lv_label_set_text(hermes_state_, link ? "在线" : "离线");
-            if (link) {
-                lv_obj_set_style_text_color(hermes_state_, lv_color_hex(0x202B2D), 0);
-            } else {
-                lv_obj_set_style_text_color(hermes_state_, lv_color_hex(0x8A8F8D), 0);
-            }
         }
         auto& wifi = WifiManager::GetInstance();
         const int rssi = wifi.IsConnected() ? wifi.GetRssi() : 0;
@@ -1863,12 +1880,7 @@ public:
             }
             lv_label_set_text(mute_text_, phase_b_text);
         }
-        if (hermes_avatar_ != nullptr && lv_obj_is_valid(hermes_avatar_)) {
-            const bool muted = mute_ui_state_ == MuteUiState::kMuted ||
-                               (mute_ui_state_ == MuteUiState::kFailed && mute_last_confirmed_);
-            const bool link = Application::GetInstance().IsServerLinkUp();
-            lv_obj_set_style_opa(hermes_avatar_, muted ? 77 : (link ? LV_OPA_COVER : 102), 0);
-        }
+        UpdateServerLinkUi();
         if (mute_overlay_label_ != nullptr && lv_obj_is_valid(mute_overlay_label_)) {
             // kMuted is the only state allowed to say "已静音".
             lv_label_set_text(mute_overlay_label_, mute_ui_state_ == MuteUiState::kFailed

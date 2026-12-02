@@ -107,8 +107,8 @@ idf.py flash
 - 日志环 `UiLog`：10 行 ×112 B、mutex、250 ms 快照、覆盖最旧、同 tag 合并 + 5 行/s、不落 NVS；
   只接 stt/tts/state/llm:emotion/wake/vad/mute/net 精选事件，不转发全部 `ESP_LOG`；不伪造 thinking/confirm/barge。
 - **Hermes 边界**：左上 `●` 是品牌名，点色/“在线”只表示**设备与 309 服务器的 WS 链路**
-  （`Application::IsServerLinkUp()`，`OnAudioChannelOpened` 置真，`OnNetworkError`/`OnAudioChannelClosed`/断网置假）；
-  设备看不到 Hermes 后端真实健康，不得说成“Hermes 已连接”。
+  （三态指示器见 `server_link_ui.h`：`IsServerLinkUp()` 为真显示呼吸绿点「在线」；Wi-Fi 在线且 4411 HTTP 控制轮询已同步、4410 WS 处于待机断开时显示常亮绿点「待机」；断网或控制轮询失败/未同步时显示灰点「离线」）；
+  设备看不到 Hermes 后端真实健康，状态仅反映设备与本地语音/控制服务的链路态。
 - 字体只用 common_20；主题刷新时 `ApplyPhaseBFonts()` 会重指所有 B1/B2 的 20px label（含 6 卡标题/值、
   8 行日志、state/mute/time/Hermes 状态），避免旧 font 悬空导致 `lv_font_get_glyph_width` 崩溃。
 - mute 200 ms 语义保持：点击先“切换中…”+`lv_refr_now()`，服务端确认后才落“已静音/解除”，失败“同步失败”。
