@@ -1,4 +1,5 @@
 #include "ota.h"
+#include "application.h"
 #include "system_info.h"
 #include "settings.h"
 #include "assets/lang_config.h"
@@ -164,16 +165,40 @@ NetworkResult<> Ota::CheckVersion() {
     cJSON *mqtt = cJSON_GetObjectItem(root, "mqtt");
     if (cJSON_IsObject(mqtt)) {
         Settings settings("mqtt", true);
+        static const char* const kMqttStringKeys[] = {
+            "endpoint", "client_id", "username", "password", "publish_topic", "subscribe_topic",
+        };
+        static const char* const kMqttIntKeys[] = {
+            "keepalive",
+        };
+        auto is_in_list = [](const char* key, const char* const* list, size_t count) {
+            if (key == nullptr) {
+                return false;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (strcmp(key, list[i]) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, mqtt) {
-            if (cJSON_IsString(item)) {
+            if (item->string == nullptr) {
+                continue;
+            }
+            if (cJSON_IsString(item) &&
+                is_in_list(item->string, kMqttStringKeys, std::size(kMqttStringKeys))) {
                 if (settings.GetString(item->string) != item->valuestring) {
                     settings.SetString(item->string, item->valuestring);
                 }
-            } else if (cJSON_IsNumber(item)) {
+            } else if (cJSON_IsNumber(item) &&
+                       is_in_list(item->string, kMqttIntKeys, std::size(kMqttIntKeys))) {
                 if (settings.GetInt(item->string) != item->valueint) {
                     settings.SetInt(item->string, item->valueint);
                 }
+            } else {
+                ESP_LOGW(TAG, "Ignoring unexpected mqtt config key: %s", item->string);
             }
         }
         has_mqtt_config_ = true;
@@ -185,16 +210,40 @@ NetworkResult<> Ota::CheckVersion() {
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(websocket)) {
         Settings settings("websocket", true);
+        static const char* const kWsStringKeys[] = {
+            "url", "token",
+        };
+        static const char* const kWsIntKeys[] = {
+            "version",
+        };
+        auto is_in_list = [](const char* key, const char* const* list, size_t count) {
+            if (key == nullptr) {
+                return false;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (strcmp(key, list[i]) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, websocket) {
-            if (cJSON_IsString(item)) {
+            if (item->string == nullptr) {
+                continue;
+            }
+            if (cJSON_IsString(item) &&
+                is_in_list(item->string, kWsStringKeys, std::size(kWsStringKeys))) {
                 if (settings.GetString(item->string) != item->valuestring) {
                     settings.SetString(item->string, item->valuestring);
                 }
-            } else if (cJSON_IsNumber(item)) {
+            } else if (cJSON_IsNumber(item) &&
+                       is_in_list(item->string, kWsIntKeys, std::size(kWsIntKeys))) {
                 if (settings.GetInt(item->string) != item->valueint) {
                     settings.SetInt(item->string, item->valueint);
                 }
+            } else {
+                ESP_LOGW(TAG, "Ignoring unexpected websocket config key: %s", item->string);
             }
         }
         has_websocket_config_ = true;
@@ -209,7 +258,7 @@ NetworkResult<> Ota::CheckVersion() {
         cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
         
         if (cJSON_IsNumber(timestamp)) {
-            // Unix time is always UTC. Set TZ separately so localtime() renders
+            // Unix time is always UTC. Set TZ separately so localtime_r() renders
             // the server's local clock without shifting time() and TLS checks.
             const double ts = timestamp->valuedouble;
             constexpr double kMinEpochMs = 946684800000.0;   // 2000-01-01 UTC
@@ -225,8 +274,12 @@ NetworkResult<> Ota::CheckVersion() {
                     char tz[24];
                     snprintf(tz, sizeof(tz), "UTC%c%d:%02d", minutes_east >= 0 ? '-' : '+',
                              abs_minutes / 60, abs_minutes % 60);
-                    setenv("TZ", tz, 1);
-                    tzset();
+                    // Serialize TZ environment mutation onto the main task to avoid
+                    // racing against clock formatting on other tasks.
+                    Application::GetInstance().Schedule([tz_str = std::string(tz)]() {
+                        setenv("TZ", tz_str.c_str(), 1);
+                        tzset();
+                    });
                 }
                 struct timeval tv = {};
                 tv.tv_sec = static_cast<time_t>(ts / 1000);

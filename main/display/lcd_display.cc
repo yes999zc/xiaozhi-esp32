@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "application.h"
 #include "board.h"
 
 #define TAG "LcdDisplay"
@@ -87,7 +88,14 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
         .callback =
             [](void* arg) {
                 LcdDisplay* display = static_cast<LcdDisplay*>(arg);
-                display->SetPreviewImage(nullptr);
+                // Defer LVGL mutations off the esp_timer task to avoid blocking on display lock.
+                Application::GetInstance().Schedule([display]() {
+                    if (display->preview_timer_ != nullptr &&
+                        esp_timer_is_active(display->preview_timer_)) {
+                        return;
+                    }
+                    display->SetPreviewImage(nullptr);
+                });
             },
         .arg = this,
         .dispatch_method = ESP_TIMER_TASK,
@@ -1089,6 +1097,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     if (image == nullptr) {
         esp_timer_stop(preview_timer_);
         lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(preview_image_, nullptr);
         lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
         preview_image_cached_.reset();
         if (gif_controller_) {

@@ -1,4 +1,5 @@
 #include "mute_controller.h"
+#include "input_validation.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -41,16 +42,9 @@ constexpr uint32_t kAuthFailuresBeforeRefresh = 3;
 
 // "http://<server-host>:4411/xiaozhi/vision" -> "http://<server-host>:4411".
 // Only the origin is kept: the device appends /debug/mute itself.
+// Strictly requires http:// or https:// with no CR/LF/control characters.
 std::string OriginOf(const std::string& url) {
-    const auto scheme_end = url.find("://");
-    if (scheme_end == std::string::npos) {
-        return "";
-    }
-    const auto path_start = url.find('/', scheme_end + 3);
-    if (path_start == std::string::npos) {
-        return url;
-    }
-    return url.substr(0, path_start);
+    return xiaozhi::ExtractHttpOrigin(url);
 }
 
 }  // namespace
@@ -84,9 +78,18 @@ void MuteController::Start() {
         }
         // Only the endpoint is persisted; `muted` always comes from the server.
         Settings settings("mute", false);
-        base_url_ = settings.GetString("base_url");
-        token_ = settings.GetString("token");
-        has_endpoint_ = !base_url_.empty() && !token_.empty();
+        std::string stored_base_url = OriginOf(settings.GetString("base_url"));
+        std::string stored_token = settings.GetString("token");
+        if (!stored_base_url.empty() && !stored_token.empty() &&
+            xiaozhi::HasNoControlChars(stored_token)) {
+            base_url_ = std::move(stored_base_url);
+            token_ = std::move(stored_token);
+            has_endpoint_ = true;
+        } else {
+            base_url_.clear();
+            token_.clear();
+            has_endpoint_ = false;
+        }
         state_ = has_endpoint_ ? MuteSyncState::kSyncing : MuteSyncState::kNoEndpoint;
         next_due_ms_ = INT64_MAX;
         stopping_ = false;
@@ -139,10 +142,10 @@ void MuteController::Stop() {
 
 void MuteController::SetEndpoint(const std::string& vision_url, const std::string& token) {
     const std::string base_url = OriginOf(vision_url);
-    if (base_url.empty() || token.empty()) {
-        ESP_LOGW(TAG, "ignoring endpoint: url=%s token=%s",
+    if (base_url.empty() || token.empty() || !xiaozhi::HasNoControlChars(token)) {
+        ESP_LOGW(TAG, "ignoring invalid endpoint: url=%s token=%s",
                  vision_url.empty() ? "(empty)" : vision_url.c_str(),
-                 token.empty() ? "missing" : "present");
+                 token.empty() ? "missing" : "invalid");
         return;
     }
 
@@ -497,7 +500,7 @@ MuteController::SyncResult MuteController::PerformSync(bool do_toggle, bool targ
     http->SetHeader("Accept", "application/json");
     http->SetHeader("Content-Type", "application/json");
     http->SetHeader("X-Wake-Poll", "1");
-    if (!wake_ack.empty()) {
+    if (!wake_ack.empty() && xiaozhi::HasNoControlChars(wake_ack)) {
         http->SetHeader("X-Wake-Ack", wake_ack);
     }
 
@@ -544,7 +547,11 @@ MuteController::SyncResult MuteController::PerformSync(bool do_toggle, bool targ
     const bool value = parsed && cJSON_IsTrue(muted);
     const cJSON* wake = cJSON_GetObjectItem(root, "wake_id");
     if (cJSON_IsString(wake) && wake->valuestring != nullptr) {
-        *wake_id_out = wake->valuestring;
+        if (xiaozhi::HasNoControlChars(wake->valuestring)) {
+            *wake_id_out = wake->valuestring;
+        } else {
+            ESP_LOGW(TAG, "ignoring wake_id with control characters");
+        }
     }
     cJSON_Delete(root);
     if (!parsed) {

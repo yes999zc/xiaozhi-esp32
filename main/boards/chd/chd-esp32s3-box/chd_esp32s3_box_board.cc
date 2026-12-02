@@ -16,6 +16,7 @@
 #include "icm42607.h"
 #include "server_link_ui.h"
 #include "lvgl_theme.h"
+#include <atomic>
 #include <mutex>
 
 #include <esp_log.h>
@@ -41,7 +42,6 @@ extern "C" {
 
 #include <nvs_flash.h>
 #include <esp_partition.h>
-#include <esp_system.h>
 #include "system_reset.h"
 
 #include "mcp_server.h"
@@ -184,10 +184,7 @@ public:
     PhaseBView phase_b_view_ = PhaseBView::kA;
     lv_timer_t* phase_b_timer_ = nullptr;
     lv_timer_t* a_dino_timer_ = nullptr;
-    lv_obj_t* media_overlay_ = nullptr;
-    lv_obj_t* media_image_ = nullptr;
     lv_timer_t* media_timer_ = nullptr;
-    std::unique_ptr<LvglImage> media_owner_;
     bool media_active_ = false;
     bool phase_b_built_ = false;
     bool dot_breathing_ = false;
@@ -212,12 +209,15 @@ public:
     void SetPreviewImage(std::unique_ptr<LvglImage> image) override {
         DisplayLockGuard lock(this);
         if (!image) {
-            if (preview_image_ != nullptr) lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
             DismissMedia();
             return;
         }
         media_active_ = true;
         SpiLcdDisplay::SetPreviewImage(std::move(image));
+        // Stop LcdDisplay's 5 s preview_timer_; CustomLcdDisplay owns the 8 s media_timer_.
+        if (preview_timer_ != nullptr) {
+            esp_timer_stop(preview_timer_);
+        }
         if (preview_image_ != nullptr) {
             lv_obj_set_pos(preview_image_, 0, 0);
             lv_obj_set_size(preview_image_, LV_HOR_RES, LV_VER_RES);
@@ -252,50 +252,63 @@ public:
         for (lv_obj_t* obj : a_hlines_) {
             if (obj != nullptr) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
         }
-        if (media_timer_ != nullptr) lv_timer_del(media_timer_);
+        if (media_timer_ != nullptr) {
+            lv_timer_delete(media_timer_);
+            media_timer_ = nullptr;
+        }
         media_timer_ = lv_timer_create(MediaTimerCb, 8000, this);
+        if (media_timer_ != nullptr) {
+            lv_timer_set_repeat_count(media_timer_, 1);
+        }
     }
 
     void DismissMedia() {
+        if (preview_timer_ != nullptr) {
+            esp_timer_stop(preview_timer_);
+        }
         if (media_timer_ != nullptr) {
-            lv_timer_del(media_timer_);
+            lv_timer_delete(media_timer_);
             media_timer_ = nullptr;
         }
         media_active_ = false;
-        HideMedia();
-        if (preview_image_ != nullptr) lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-        if (content_ != nullptr) lv_obj_add_flag(content_, LV_OBJ_FLAG_HIDDEN);
-        for (lv_obj_t* obj : {phase_b_bg_, ui_bar_, baseline_}) {
-            if (obj != nullptr) lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        if (preview_image_ != nullptr) {
+            lv_image_set_src(preview_image_, nullptr);
+            lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
         }
-        ApplyViewLayout();
-        UpdateStatusLine();
+        preview_image_cached_.reset();
+        if (emoji_box_ != nullptr) {
+            if (phase_b_built_ || face_ready_) {
+                lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (content_ != nullptr) lv_obj_add_flag(content_, LV_OBJ_FLAG_HIDDEN);
+        if (phase_b_built_) {
+            for (lv_obj_t* obj : {phase_b_bg_, ui_bar_, baseline_}) {
+                if (obj != nullptr) lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            }
+            ApplyViewLayout();
+            UpdateStatusLine();
+        }
     }
 
     static void MediaTapCb(lv_event_t* e) {
         auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-        if (self != nullptr) self->DismissMedia();
+        if (self != nullptr) {
+            DisplayLockGuard lock(self);
+            self->DismissMedia();
+        }
     }
 
     static void MediaTimerCb(lv_timer_t* timer) {
         auto* self = static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer));
         if (self != nullptr) {
+            DisplayLockGuard lock(self);
+            // LVGL auto-deletes repeat_count==1 timers after this callback returns.
             self->media_timer_ = nullptr;
             self->DismissMedia();
         }
-    }
-
-    void HideMedia() {
-        if (media_timer_ != nullptr) {
-            lv_timer_del(media_timer_);
-            media_timer_ = nullptr;
-        }
-        if (media_overlay_ != nullptr && lv_obj_is_valid(media_overlay_)) {
-            lv_obj_del(media_overlay_);
-        }
-        media_overlay_ = nullptr;
-        media_image_ = nullptr;
-        media_owner_.reset();
     }
 
     void SetPhaseBView(int view) {
@@ -636,9 +649,21 @@ public:
             lv_obj_add_event_cb(content_, ScreenClickCb, LV_EVENT_CLICKED, this);
         }
 
+#if defined(USE_LCD_3_5) || defined(USE_LCD_3_5_TFT)
+        if (width_ >= 480 && height_ >= 320) {
+            // Phase B owns the 480x320 screen: skip SetupFace() so the hidden
+            // kawaii canvas never wastes PSRAM or renders at 16.7 FPS in background.
+            SetupSubtitle(screen);
+            SetupMuteUi(screen);
+            SetupPhaseB(screen);
+        } else {
+            SetupFace(screen);
+            SetupMuteUi(screen);
+        }
+#else
         SetupFace(screen);
         SetupMuteUi(screen);
-        SetupPhaseB(screen);
+#endif
     }
 
     // ---- UI v2 Phase B1: A view (text-only, no face) ---------------------
@@ -1043,6 +1068,9 @@ public:
         if (face_panel_ != nullptr && lv_obj_is_valid(face_panel_)) {
             lv_obj_add_flag(face_panel_, LV_OBJ_FLAG_HIDDEN);
         }
+        if (face_ready_) {
+            face_set_paused(true);
+        }
         if (mute_overlay_ != nullptr && lv_obj_is_valid(mute_overlay_)) {
             lv_obj_add_flag(mute_overlay_, LV_OBJ_FLAG_HIDDEN);
         }
@@ -1228,9 +1256,6 @@ public:
         if (self->media_active_) {
             return;
         }
-        if (self->media_overlay_ != nullptr) {
-            return;  // full-screen media owns the panel
-        }
         const bool speaking = Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
         const bool subtitle = self->subtitle_bar_ != nullptr && lv_obj_is_valid(self->subtitle_bar_) &&
                               !lv_obj_has_flag(self->subtitle_bar_, LV_OBJ_FLAG_HIDDEN);
@@ -1366,6 +1391,22 @@ public:
         }
     }
 
+    static void ApplyFontToSubtree(lv_obj_t* obj, const lv_font_t* font) {
+        if (obj == nullptr || !lv_obj_is_valid(obj)) {
+            return;
+        }
+        if (lv_obj_check_type(obj, &lv_label_class)) {
+            const lv_font_t* cur = lv_obj_get_style_text_font(obj, LV_PART_MAIN);
+            if (cur != &lv_font_montserrat_14) {
+                lv_obj_set_style_text_font(obj, font, LV_PART_MAIN);
+            }
+        }
+        const uint32_t children = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < children; ++i) {
+            ApplyFontToSubtree(lv_obj_get_child(obj, static_cast<int32_t>(i)), font);
+        }
+    }
+
     // Theme refreshes replace the runtime font and release the old one. Every
     // label that captured ActiveTextFont() at setup must be re-pointed, or its
     // style_text_font dangles and LVGL crashes in lv_font_get_glyph_width
@@ -1407,6 +1448,9 @@ public:
             for (uint32_t i = 0; i < children; ++i) {
                 set(lv_obj_get_child(card, i));
             }
+        }
+        if (setting_box_ != nullptr && lv_obj_is_valid(setting_box_)) {
+            ApplyFontToSubtree(setting_box_, font);
         }
     }
 
@@ -1539,7 +1583,7 @@ public:
             return;
         }
         DisplayLockGuard lock(self);
-        if (self->media_active_ || self->media_overlay_ != nullptr) {
+        if (self->media_active_) {
             if (self->dino_root_ != nullptr) lv_obj_add_flag(self->dino_root_, LV_OBJ_FLAG_HIDDEN);
             return;
         }
@@ -1751,7 +1795,6 @@ public:
         // button says that a switch is in flight.
         self->mute_ui_state_ = MuteUiState::kToggling;
         self->UpdateMuteUi();
-        lv_refr_now(nullptr);
         self->mute_click_render_ms_ = lv_tick_elaps(started);
         ESP_LOGI("CHD_UI", "mute_ui_ms=%u", (unsigned)self->mute_click_render_ms_);
         Application::GetInstance().ToggleMute();
@@ -1932,7 +1975,6 @@ public:
         const bool final_state = state == MuteUiState::kMuted ||
                                  state == MuteUiState::kUnmuted || state == MuteUiState::kFailed;
         if (mute_click_pending_ && final_state) {
-            lv_refr_now(nullptr);
             const uint32_t total = lv_tick_elaps(mute_click_tick_);
             const uint32_t network =
                 total >= mute_click_render_ms_ ? total - mute_click_render_ms_ : 0;
@@ -1995,6 +2037,13 @@ public:
 
     bool SetTextFont(std::shared_ptr<LvglFont> text_font) override {
         DisplayLockGuard lock(this);
+        // Close any open settings popup before swapping the theme font so none of
+        // its labels retain a dangling pointer to the released font.
+        if (setting_box_ != nullptr && lv_obj_is_valid(setting_box_)) {
+            lv_obj_delete(setting_box_);
+            setting_box_ = nullptr;
+            volume_slider_ = nullptr;
+        }
         bool ok = SpiLcdDisplay::SetTextFont(text_font);
         if (subtitle_label_ != nullptr && lv_obj_is_valid(subtitle_label_)) {
             lv_obj_set_style_text_font(subtitle_label_, ActiveTextFont(), 0);
@@ -2138,7 +2187,7 @@ public:
             SpiLcdDisplay::SetChatMessage(role, content);
             return;
         }
-        if (!face_ready_ || !subtitle_visible_) {
+        if ((!face_ready_ && !phase_b_built_) || !subtitle_visible_) {
             SpiLcdDisplay::SetChatMessage(role, content);
             return;
         }
@@ -2183,6 +2232,14 @@ public:
     virtual bool SetEmotion(const char* emotion) override {
         DisplayLockGuard lock(this);
         if (!face_ready_) {
+            if (phase_b_built_) {
+                // Phase B is text-only and intentionally skips the hidden kawaii
+                // canvas; acknowledge the emotion without unhiding stock emoji.
+                face_emotion_t mapped = FaceEmotionFromName(emotion);
+                ESP_LOGD(TAG, "phase B emotion: %s -> %d", emotion != nullptr ? emotion : "(null)",
+                         (int)mapped);
+                return true;
+            }
             // Before the face exists (or if canvas init failed) keep stock behaviour.
             return SpiLcdDisplay::SetEmotion(emotion);
         }
@@ -2782,6 +2839,7 @@ static void TouchPointFilter(esp_lcd_touch_handle_t tp) {
 }
 #endif  // CHD_TOUCH_POINT_FILTER
 
+#if CHD_TOUCH_LOG_INDEV
 // Runs as an LVGL timer, i.e. after the indev has processed the sample, so
 // lv_indev_get_active_obj() is meaningful here (it is always NULL inside
 // read_data). Logs only when the answer changes, plus a 10 s heartbeat.
@@ -2834,6 +2892,7 @@ static void IndevActTimerCb(lv_timer_t* timer) {
                  static_cast<unsigned>(s_forced_releases));
     }
 }
+#endif  // CHD_TOUCH_LOG_INDEV
 
 // Installed over the driver callback: only LVGL's indev path goes through this,
 // so counting here measures exactly what LVGL polls, and the phantom filter is
@@ -2844,27 +2903,43 @@ static void IndevActTimerCb(lv_timer_t* timer) {
 // 2026-11-02 boot loop. Report "no points" instead: a missed frame is harmless,
 // a reboot loop is not.
 static int64_t s_touch_last_err_log_us = 0;
-static int64_t s_i2c_last_reset_us = 0;
+static int64_t s_touch_backoff_until_us = 0;
+static std::atomic<int64_t> s_i2c_last_reset_us{0};
 static uint32_t s_touch_err_streak = 0;
 static i2c_master_bus_handle_t s_shared_i2c_bus = nullptr;
 
-// Recover the shared I2C port 1 bus (FT6336 + ICM-42607 + ES8311 + ES7210)
-// if a slave stretches SCL or leaves the FSM wedged, rate-limited to once/5 s.
-static void TryResetSharedI2cBus(const char* source) {
+// Recover the shared I2C port 1 bus (FT6336 + ICM-42607 + ES8311 + ES7210) ONLY
+// on bus-hang error codes (timeout / wedged state), NOT single-slave NACK
+// (ESP_ERR_INVALID_RESPONSE), rate-limited to once per 5 s.
+static void TryResetSharedI2cBus(const char* source, esp_err_t err) {
     if (s_shared_i2c_bus == nullptr) {
         return;
     }
-    const int64_t now_us = esp_timer_get_time();
-    if (now_us - s_i2c_last_reset_us < 5 * 1000 * 1000) {
+    if (err != ESP_ERR_TIMEOUT && err != ESP_ERR_INVALID_STATE) {
         return;
     }
-    s_i2c_last_reset_us = now_us;
+    const int64_t now_us = esp_timer_get_time();
+    int64_t prev_us = s_i2c_last_reset_us.load(std::memory_order_relaxed);
+    if (now_us - prev_us < 5 * 1000 * 1000) {
+        return;
+    }
+    if (!s_i2c_last_reset_us.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+        return;
+    }
     const esp_err_t rerr = i2c_master_bus_reset(s_shared_i2c_bus);
-    ESP_LOGW("CHD_I2C", "shared I2C bus reset (%s) -> %s", source, esp_err_to_name(rerr));
+    ESP_LOGW("CHD_I2C", "shared I2C bus reset (%s, err=%s) -> %s", source, esp_err_to_name(err),
+             esp_err_to_name(rerr));
 }
 
 static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
     s_touch_indev_reads = s_touch_indev_reads + 1;  // volatile: C++20 forbids ++
+    const int64_t now_us = esp_timer_get_time();
+    if (s_touch_backoff_until_us > 0 && now_us < s_touch_backoff_until_us) {
+        if (tp != nullptr) {
+            tp->data.points = 0;
+        }
+        return ESP_OK;
+    }
     const esp_err_t err =
         (s_touch_read_orig != nullptr) ? s_touch_read_orig(tp) : ESP_ERR_INVALID_STATE;
     if (err != ESP_OK) {
@@ -2874,9 +2949,11 @@ static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
         ++s_touch_err_streak;
         if (s_touch_err_streak >= 3) {
             s_touch_err_streak = 0;
-            TryResetSharedI2cBus("touch");
+            // Back off for 5 s after 3 consecutive failures so a sleeping or
+            // disconnected touch chip never hammers the shared I2C bus every 20 ms.
+            s_touch_backoff_until_us = now_us + 5 * 1000 * 1000;
+            TryResetSharedI2cBus("touch", err);
         }
-        const int64_t now_us = esp_timer_get_time();
         if (now_us - s_touch_last_err_log_us > 5 * 1000 * 1000) {
             s_touch_last_err_log_us = now_us;
             s_touch_poll_fails = s_touch_poll_fails + 1;
@@ -2886,6 +2963,7 @@ static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
         return ESP_OK;
     }
     s_touch_err_streak = 0;
+    s_touch_backoff_until_us = 0;
 #if CHD_TOUCH_PHANTOM_FILTER
     if (err == ESP_OK) {
         TouchFilterApply(tp);
@@ -3269,6 +3347,7 @@ private:
         }
     }
 
+#if CHD_TOUCH_DIAG
     // task-29 round 3: one build, three observations, no interaction changes.
     // (1) scan the whole 7-bit range: "everything ACKs" means the bus is lying
     //     (SDA stuck / no pull-up), and then 0x38 means nothing either.
@@ -3292,6 +3371,7 @@ private:
                      count);
         }
     }
+#endif  // CHD_TOUCH_DIAG
 
     // (2) who answered at 0x38? FT6336 chip-id (0xA3) should read 0x64.
     void TouchIdentifyAddr38() {
@@ -3422,14 +3502,19 @@ private:
                          "driver = GT911 (addr 0x%02X), indev registered x=0..%u y=0..%u",
                          ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS, static_cast<unsigned>(width - 1),
                          static_cast<unsigned>(height - 1));
-            } else {
-                ESP_LOGE("CHD_TOUCH", "driver = GT911, lvgl_port_add_touch returned nullptr");
+                ESP_LOGI(TAG, "Touch panel initialized successfully");
+                return true;
             }
+            ESP_LOGE("CHD_TOUCH", "driver = GT911, lvgl_port_add_touch returned nullptr");
         } else {
             ESP_LOGE("CHD_TOUCH", "driver = GT911, but there is no LVGL display");
         }
-        ESP_LOGI(TAG, "Touch panel initialized successfully");
-        return true;
+        s_touch_kind = CHD_TOUCH_NONE;
+        s_touch = nullptr;
+        s_touch_read_orig = nullptr;
+        esp_lcd_touch_del(tp);
+        esp_lcd_panel_io_del(tp_io_handle);
+        return false;
     }
 
     bool InitializeTouch_ft6336(void) {
@@ -3496,7 +3581,12 @@ private:
             return false;
         }
 
-        esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle);
+        esp_err_t io_err = esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle);
+        if (io_err != ESP_OK || tp_io_handle == nullptr) {
+            ESP_LOGE("CHD_TOUCH", "FT5x06 esp_lcd_new_panel_io_i2c failed (%s) - booting without touch",
+                     esp_err_to_name(io_err));
+            return false;
+        }
         esp_err_t tp_err = esp_lcd_touch_new_i2c_ft5x06(tp_io_handle, &tp_cfg, &tp);
         ESP_LOGI("CHD_TOUCH", "esp_lcd_touch_new_i2c_ft5x06 -> %s (0x%x)", esp_err_to_name(tp_err),
                  static_cast<unsigned>(tp_err));
@@ -3595,14 +3685,20 @@ private:
                 ESP_LOGI("CHD_TOUCH", "post-frame act timer created=%p (period 300 ms)",
                          static_cast<void*>(act_timer));
 #endif
-            } else {
-                ESP_LOGE("CHD_TOUCH", "driver = FT5x06, lvgl_port_add_touch returned nullptr");
+                return true;
             }
+            ESP_LOGE("CHD_TOUCH", "driver = FT5x06, lvgl_port_add_touch returned nullptr");
         } else {
             ESP_LOGE(TAG, "Touch display is not initialized");
             ESP_LOGE("CHD_TOUCH", "driver = FT5x06, but there is no LVGL display");
         }
-        return true;
+        s_touch_kind = CHD_TOUCH_NONE;
+        s_touch = nullptr;
+        s_touch_read_orig = nullptr;
+        s_ft_io = nullptr;
+        esp_lcd_touch_del(tp);
+        esp_lcd_panel_io_del(tp_io_handle);
+        return false;
     }
 
     void InitializeTouch() {
@@ -3618,7 +3714,9 @@ private:
         // vendor factory image only ever mentions GT911 - so 0x38 was almost
         // certainly some other device sharing I2C port 1 (ES7210 is 0x40,
         // ES8311 0x18, so something else answered there).
+#if CHD_TOUCH_DIAG
         TouchScanI2cBus();
+#endif
         TouchIdentifyAddr38();
         const esp_err_t probe_38 = i2c_master_probe(i2c_bus_, ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, 50);
         const esp_err_t probe_5d = i2c_master_probe(i2c_bus_, ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS, 50);
@@ -3739,7 +3837,7 @@ private:
             if (++imu_err_streak_ >= 3) {
                 imu_err_streak_ = 0;
                 imu_backoff_ticks_ = 10;  // 10 x 500 ms = 5 s cooldown
-                TryResetSharedI2cBus("imu");
+                TryResetSharedI2cBus("imu", imu_.last_err());
             }
             return;
         }
@@ -3985,18 +4083,20 @@ private:
             }
         );
 
+#if !CONFIG_USE_EMOTE_MESSAGE_STYLE
         mcp_server.AddTool("self.screen.set_view",
-            "Phase B view: 0=A (7 logs), 1=B (6 cards), 2=C (8 logs).",
+            "Phase B view: 0=A (7 logs + dino strip), 1=B (6 cards + 3 logs), "
+            "2=C (8 logs + debug), 3=D (dino game).",
             PropertyList({Property("view", kPropertyTypeInteger, 0, 3)}),
             [this](const PropertyList& properties) -> ReturnValue {
-                auto* display = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
-                if (display == nullptr) {
+                if (touch_display_ == nullptr) {
                     return false;
                 }
-                display->SetPhaseBView(properties["view"].value<int>());
+                touch_display_->SetPhaseBView(properties["view"].value<int>());
                 return true;
             }
         );
+#endif
 
         // M7-S1 spike helper - DEBUG/SPIKE ONLY, not a product feature.
         // It exists so M7 acceptance can put the face into a known expression

@@ -92,7 +92,27 @@ public:
         if (lock && subtitle_) lv_label_set_text(subtitle_, "");
     }
 
-    void RemoveChatMessage(const char*, const char*) override {}
+    void RemoveChatMessage(const char* role, const char* content) override {
+        (void)role;
+        if (!content) return;
+        DisplayLockGuard lock(this);
+        if (!lock || !subtitle_) return;
+        const char* current = lv_label_get_text(subtitle_);
+        if (current != nullptr && std::strcmp(current, content) == 0) {
+            lv_label_set_text(subtitle_, "");
+        }
+    }
+
+    void SetPreviewImage(std::unique_ptr<LvglImage> image) override {
+        DisplayLockGuard lock(this);
+        if (!lock) return;
+        SpiLcdDisplay::SetPreviewImage(std::move(image));
+        // DeskMateCubeDisplay replaces emoji_box_ with its custom face_; keep
+        // emoji_box_ hidden even after LcdDisplay's 5 s preview timer dismisses.
+        if (emoji_box_) {
+            lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     bool SetEmotion(const char* emotion) override {
         if (!emotion) return false;

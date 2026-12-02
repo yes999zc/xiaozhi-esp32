@@ -188,6 +188,13 @@ void face_set_position(int16_t x, int16_t y);
 lv_obj_t *face_get_container(void);
 
 /**
+ * @brief Pause or resume the periodic face animation timer
+ *
+ * @param paused true to pause rendering ticks, false to resume
+ */
+void face_set_paused(bool paused);
+
+/**
  * @brief Clean up face animation resources
  */
 void face_animation_deinit(void);

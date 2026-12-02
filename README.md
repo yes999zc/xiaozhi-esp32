@@ -16,14 +16,15 @@ remain the foundation of this project.
 ### What this fork adds
 
 - **3.5-inch Desk Terminal (`chd-esp32s3-box-lcd35`)**:
-  - Persona UI v2: A/B/C information views, six expression states, idle dino
-    strip, 480×320 dino game view, and full-screen PNG media preview.
+  - Persona UI v2: A/B/C/D views, 3-state Hermes server-link indicator
+    (Online / Standby / Offline), idle dino strip, 480×150 dino game area, and
+    full-screen PNG media preview.
   - **ICM-42607-P IMU 0°/180° auto-rotation**: hardware ST7796/ST7789 flip with
-    synchronized LVGL touch rotation, ±500 mg tilt dead-zone + 750 ms debounce,
-    NVS-persisted `auto` / `0` / `180` modes, and MCP tools
+    synchronized LVGL touch rotation, ±500 mg tilt dead-zone + 500 ms poll /
+    ~1.0 s debounce, NVS-persisted `auto` / `0` / `180` modes, and MCP tools
     `self.screen.set_rotation` / `self.screen.get_rotation`.
-  - Touch I2C fault tolerance on cold boot, left/right tap zones, and BOOT key
-    wake.
+  - Shared I2C timeout/recovery with touch error backoff, left/right tap zones,
+    and BOOT key wake.
 - **Desk Mate Cube (`nologo/xingzhi-cube-1.54tft-wifi`)**:
   - Streamlined 240×240 companion screen with status, face, confirmed mute
     state, and latest subtitle (see
@@ -99,9 +100,9 @@ MIT. See [LICENSE](LICENSE) and the upstream license notices.
 ### 本分支增加的内容
 
 - **3.5 英寸桌面终端（`chd-esp32s3-box-lcd35`）**：
-  - 人格化 UI v2：A/B/C 信息视图、六种表情状态、空闲恐龙条、480×320 恐龙游戏视图与全屏 PNG 媒体预览。
-  - **ICM-42607-P 重力感应 0° / 180° 自动旋转**：基于 LVGL 9 硬件翻转屏幕并自动同步触控坐标，支持 ±500 mg 倾角死区与 750 ms 防抖、NVS 持久化 `auto` / `0` / `180` 模式，以及 MCP 工具 `self.screen.set_rotation` / `self.screen.get_rotation`。
-  - 冷启动触摸 I2C 容错、左右分区点击与 BOOT 键短按唤醒。
+  - 人格化 UI v2：A/B/C/D 视图、Hermes 三态链路指示器（在线 / 待机 / 离线）、空闲恐龙条、480×150 恐龙游戏区与全屏 PNG 媒体预览。
+  - **ICM-42607-P 重力感应 0° / 180° 自动旋转**：基于 LVGL 9 硬件翻转屏幕并自动同步触控坐标，支持 ±500 mg 倾角死区与 500 ms 轮询 / ~1.0 s 防抖、NVS 持久化 `auto` / `0` / `180` 模式，以及 MCP 工具 `self.screen.set_rotation` / `self.screen.get_rotation`。
+  - 共享 I2C 超时保护、故障恢复与触摸错误退避，左右分区点击与 BOOT 键短按唤醒。
 - **Desk Mate Cube（`nologo/xingzhi-cube-1.54tft-wifi`）**：
   - 专为 240×240 屏幕设计的简洁伙伴界面（连接状态、表情、确认态静音标识、最新字幕，详见[Cube 板型与按键说明](main/boards/nologo/xingzhi-cube-1.54tft-wifi/README-desk-mate.md)）。
 - **安全与稳定性加固**：

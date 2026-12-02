@@ -217,6 +217,17 @@ esp_err_t face_animation_init(face_config_t *config)
     if (!face_state.left_eye_buf || !face_state.right_eye_buf || !face_state.mouth_buf)
     {
         FACE_LOGE(TAG, "Failed to allocate canvas buffers");
+        free(face_state.left_eye_buf);
+        face_state.left_eye_buf = NULL;
+        free(face_state.right_eye_buf);
+        face_state.right_eye_buf = NULL;
+        free(face_state.mouth_buf);
+        face_state.mouth_buf = NULL;
+        if (face_state.face_container)
+        {
+            lv_obj_del(face_state.face_container);
+            face_state.face_container = NULL;
+        }
         face_unlock();
         return ESP_ERR_NO_MEM;
     }
@@ -2112,6 +2123,23 @@ void face_set_position(int16_t x, int16_t y)
 lv_obj_t *face_get_container(void)
 {
     return face_state.initialized ? face_state.face_container : NULL;
+}
+
+void face_set_paused(bool paused)
+{
+    if (!face_state.initialized || !face_state.anim_timer)
+        return;
+
+    face_lock();
+    if (paused)
+    {
+        lv_timer_pause(face_state.anim_timer);
+    }
+    else
+    {
+        lv_timer_resume(face_state.anim_timer);
+    }
+    face_unlock();
 }
 
 void face_animation_deinit(void)

@@ -8,6 +8,7 @@ components/*
 !components/lvgl_kawaii_face/
 managed_components/
 build/
+build-*/
 dist/
 .vscode/
 .devcontainer/

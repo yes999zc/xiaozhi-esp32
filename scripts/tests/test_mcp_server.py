@@ -121,12 +121,18 @@ class McpServerTest(unittest.TestCase):
             #include "press_to_talk_mcp_tool.h"
             int main(int argc, char**) {
                 auto& server = McpServer::GetInstance();
+                server.AddUserOnlyTools();
                 PressToTalkMcpTool press_to_talk;
                 press_to_talk.Initialize();
                 server.AddTool("test.error", "Return a tool error",
                     PropertyList({Property("message", kPropertyTypeString)}),
                     [](const PropertyList& args) -> ToolResult {
                         return std::unexpected(args["message"].value<std::string>());
+                    });
+                server.AddUserOnlyTool("test.user_only", "User-only test tool",
+                    PropertyList(),
+                    [](const PropertyList&) -> ReturnValue {
+                        return std::string("authorized");
                     });
                 McpServer::ResponseSender sender;
                 if (argc > 1) {
@@ -202,9 +208,12 @@ class McpServerTest(unittest.TestCase):
         return responses
 
     @staticmethod
-    def call(request_id, name, arguments):
+    def call(request_id, name, arguments, with_user_tools=None):
+        params = {"name": name, "arguments": arguments}
+        if with_user_tools is not None:
+            params["withUserTools"] = with_user_tools
         return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
-                "params": {"name": name, "arguments": arguments}}
+                "params": params}
 
     def assert_error(self, response, request_id, code, message):
         self.assertEqual(response, {"jsonrpc": "2.0", "id": request_id,
@@ -241,6 +250,39 @@ class McpServerTest(unittest.TestCase):
     def test_missing_argument_keeps_error_code(self):
         response, = self.responses([self.call(7, "self.set_press_to_talk", {})])
         self.assert_error(response, 7, -32602, "Missing required argument: mode")
+
+    def test_user_only_tool_requires_authorization(self):
+        requests = [
+            self.call(10, "test.user_only", {}),
+            self.call(11, "test.user_only", {}, with_user_tools=False),
+            self.call(12, "test.user_only", {}, with_user_tools="true"),
+            self.call(13, "test.user_only", {}, with_user_tools=True),
+        ]
+        r10, r11, r12, r13 = self.responses(requests)
+        for req_id, resp in [(10, r10), (11, r11), (12, r12)]:
+            self.assert_error(resp, req_id, -32603,
+                              "Tool requires user authorization: test.user_only")
+        self.assertEqual(r13, {"jsonrpc": "2.0", "id": 13,
+            "result": {"content": [{"type": "text", "text": "authorized"}], "isError": False}})
+
+    def test_url_scheme_validation_on_user_tools(self):
+        requests = [
+            self.call(20, "self.upgrade_firmware", {"url": "file:///etc/passwd"},
+                      with_user_tools=True),
+            self.call(21, "self.upgrade_firmware", {"url": "http://example.com/a\r\nb"},
+                      with_user_tools=True),
+            self.call(22, "self.assets.set_download_url", {"url": "ftp://example.com/assets.bin"},
+                      with_user_tools=True),
+            self.call(23, "self.assets.set_download_url", {"url": "https://example.com/assets.bin"},
+                      with_user_tools=True),
+        ]
+        r20, r21, r22, r23 = self.responses(requests)
+        self.assert_error(r20, 20, -32603, "Invalid firmware URL: must be http:// or https://")
+        self.assert_error(r21, 21, -32603, "Invalid firmware URL: must be http:// or https://")
+        self.assert_error(r22, 22, -32603,
+                          "Invalid assets download URL: must be http:// or https://")
+        self.assertEqual(r23, {"jsonrpc": "2.0", "id": 23,
+            "result": {"content": [{"type": "text", "text": "true"}], "isError": False}})
 
 
 if __name__ == "__main__":

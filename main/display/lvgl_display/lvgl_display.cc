@@ -24,9 +24,20 @@ LvglDisplay::LvglDisplay() {
         .callback =
             [](void* arg) {
                 LvglDisplay* display = static_cast<LvglDisplay*>(arg);
-                DisplayLockGuard lock(display);
-                lv_obj_add_flag(display->notification_label_, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_remove_flag(display->status_label_, LV_OBJ_FLAG_HIDDEN);
+                // Never block the esp_timer system task on LVGL's display mutex.
+                Application::GetInstance().Schedule([display]() {
+                    if (display->notification_timer_ != nullptr &&
+                        esp_timer_is_active(display->notification_timer_)) {
+                        return;
+                    }
+                    DisplayLockGuard lock(display);
+                    if (display->notification_label_ != nullptr) {
+                        lv_obj_add_flag(display->notification_label_, LV_OBJ_FLAG_HIDDEN);
+                    }
+                    if (display->status_label_ != nullptr) {
+                        lv_obj_remove_flag(display->status_label_, LV_OBJ_FLAG_HIDDEN);
+                    }
+                });
             },
         .arg = this,
         .dispatch_method = ESP_TIMER_TASK,
@@ -217,17 +228,17 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
     // transitions (update_all=true) and on every minute change thereafter.
     if (app.GetDeviceState() == kDeviceStateIdle) {
         time_t now = time(NULL);
-        struct tm* tm_now = localtime(&now);
-        if (tm_now->tm_year >= 2025 - 1900) {
-            int cur_min = tm_now->tm_hour * 60 + tm_now->tm_min;
+        struct tm tm_now = {};
+        if (localtime_r(&now, &tm_now) != nullptr && tm_now.tm_year >= 2025 - 1900) {
+            int cur_min = tm_now.tm_hour * 60 + tm_now.tm_min;
             if (update_all || cur_min != last_displayed_clock_min_) {
                 last_displayed_clock_min_ = cur_min;
                 char time_str[16];
-                strftime(time_str, sizeof(time_str), "%H:%M", tm_now);
+                strftime(time_str, sizeof(time_str), "%H:%M", &tm_now);
                 SetStatus(time_str);
             }
         } else {
-            ESP_LOGW(TAG, "System time not set (tm_year=%d)", tm_now->tm_year);
+            ESP_LOGW(TAG, "System time not set (tm_year=%d)", tm_now.tm_year);
         }
     } else {
         // Reset so the clock re-appears immediately when idle resumes.

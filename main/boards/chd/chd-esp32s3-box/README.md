@@ -1,12 +1,13 @@
 # chd-esp32s3-box
 
 ## 简介
-chd-esp32s3-box AIoT 开发套件，搭载 ESP32-S3-WROOM-1 模组，配备 2.8 英寸 320x240 ST7789 显示屏，双麦克风阵列，支持离线语音唤醒与设备端回声消除（AEC）功能。
+chd-esp32s3-box AIoT 开发套件，搭载 ESP32-S3-WROOM-1 模组，支持 3.5 英寸 480×320 ST7796（`chd-esp32s3-box-lcd35`）与 2.8 英寸 320×240 ST7789 显示屏，双麦克风阵列，支持离线语音唤醒与设备端回声消除（AEC）功能。
 
 ## 硬件特性
 
 - **主控**: ESP32-S3-WROOM-1 (16MB Flash, 8MB PSRAM)
-- **显示屏**: 2.8 英寸 LCD (320x240, ST7789)
+- **显示屏**: 3.5 英寸 LCD (480x320, ST7796) 或 2.8 英寸 LCD (320x240, ST7789)
+- **传感器**: ICM-42607-P IMU（共享 I2C 0x68，支持 0°/180° 自动旋转）+ FT6336 电容触摸（0x38）
 - **音频**: ES8311 音频 Codec + ES7210 双麦 ADC
 - **音频功能**: 支持设备端 AEC (回声消除)
 - **按键**: BOOT 单击 = 开始/结束对话，长按 3 s = 恢复出厂
@@ -92,27 +93,28 @@ idf.py flash
 4. 脸的子树递归去掉 `LV_OBJ_FLAG_CLICKABLE`，点击只会落在脸面板；
 5. 字幕条与其 label 也去掉 `LV_OBJ_FLAG_CLICKABLE`（否则会吃掉落点，单击失效）。
 
-### UI v2 Phase B1/B2：A/B/C 信息屏（text-only）
+### UI v2 Phase B1/B2：A/B/C/D 信息屏（text-only，仅 480×320 3.5 寸横屏）
 
-- 9哥 2026-10-28 拍板 text-only：A/B/C 用信息屏替代 kawaii 脸；A 默认，点左上 `● Hermes 在线` 循环
-  **A → B → C → A**，不落 NVS，开机回 A；保留 3 s boot guard + 400 ms 手势 guard；日志区不可点。
-- 设计语言：纸白 `#F2EEE1`、墨字 `#202B2D`、橙色 `#E2703A`（仅状态点/ECG）；顶栏 44 px 一行
-  `● Hermes 在线/离线` 在左，右侧 `静音/未静音` + `HH:MM`；静音/解除点右下 Hermes 头像（30% 透明）。
-  底部字幕 480×44 黑底白字；空闲显示 ECG，说话时隐藏 ECG 显示字幕。
+- 9哥 2026-10-28 拍板 text-only：A/B/C/D 用信息屏替代 kawaii 脸；A 默认，点左上 `● Hermes 在线/待机/离线` 循环
+  **A → B → C → D → A**，不落 NVS，开机回 A；保留 3 s boot guard + 400 ms 手势 guard；日志区不可点。
+- 设计语言：纸白 `#F2EEE1`、墨字 `#202B2D`、橙色 `#E2703A`（仅 ECG）；顶栏 44 px 一行
+  `● Hermes 在线/待机/离线` 在左，右侧 `静音/未静音` + `HH:MM`；静音/解除可点顶栏状态或右下 Hermes 头像（静音时 30% 透明）。
+  底部字幕 480×44 黑底白字；A 视图底部显示 480×47 恐龙跑酷条，B 视图显示 ECG，D 视图下部为 480×150 恐龙小游戏区，说话/字幕时自动让位。
 - **A**：7 行日志 y44..275（33 px，宽 328，避开头像）；头像 64×72 @(408,204)；静音仍由头像触发。
 - **B**：6 卡 3×2（状态/静音/音量/RSSI/SRAM/音频帧），卡 152×62、gap 4，y44..172；下方 3 行日志
   y180..273（31 px，宽 328）；头像/ECG/字幕同 A；切到 B 只刷新卡值（250 ms），不重建整屏。
-- **C**：8 行日志 y44..276（29 px，宽 400，x8..408）；右下保留 **56×64 头像** @(416,212)（等比缩放，
-  保留点头像静音/解除与静音 30% 透明）；底部字幕/ECG 同 A；调试值在顶栏/日志前缀，不另建浮层。
+- **C**：8 行日志 y44..276（27 px，宽 400，x8..408）；右下保留 **56×64 头像** @(416,212)（等比缩放，
+  保留点头像静音/解除与静音 30% 透明）；底部显示调试行；字幕时隐藏调试行。
+- **D**：上部 3 行日志 + 下部 480×150 恐龙小游戏（点击游戏区跳跃，隐藏头像与底线）。
 - 日志环 `UiLog`：10 行 ×112 B、mutex、250 ms 快照、覆盖最旧、同 tag 合并 + 5 行/s、不落 NVS；
   只接 stt/tts/state/llm:emotion/wake/vad/mute/net 精选事件，不转发全部 `ESP_LOG`；不伪造 thinking/confirm/barge。
-- **Hermes 边界**：左上 `●` 是品牌名，点色/“在线”只表示**设备与 309 服务器的 WS 链路**
+- **Hermes 边界**：左上 `●` 是品牌名，点色/文字只表示**设备与语音/控制服务的链路态**
   （三态指示器见 `server_link_ui.h`：`IsServerLinkUp()` 为真显示呼吸绿点「在线」；Wi-Fi 在线且 4411 HTTP 控制轮询已同步、4410 WS 处于待机断开时显示常亮绿点「待机」；断网或控制轮询失败/未同步时显示灰点「离线」）；
   设备看不到 Hermes 后端真实健康，状态仅反映设备与本地语音/控制服务的链路态。
-- 字体只用 common_20；主题刷新时 `ApplyPhaseBFonts()` 会重指所有 B1/B2 的 20px label（含 6 卡标题/值、
+- 字体只用 common_20；主题刷新时 `SetTextFont()` 会先关闭已打开的设置栏并由 `ApplyPhaseBFonts()` 重指所有 B1/B2 的 20px label（含 6 卡标题/值、
   8 行日志、state/mute/time/Hermes 状态），避免旧 font 悬空导致 `lv_font_get_glyph_width` 崩溃。
-- mute 200 ms 语义保持：点击先“切换中…”+`lv_refr_now()`，服务端确认后才落“已静音/解除”，失败“同步失败”。
-- 隐藏的 kawaii 脸动画仍在后台运行（只 HIDDEN 未暂停）；留 B2/后续评估暂停以省 CPU。
+- mute 语义保持：点击先显示“切换中…”，由 LVGL 正常帧周期刷新（不再调用阻塞式 `lv_refr_now()`），服务端确认后才落“已静音/未静音”，失败显示“同步失败”。
+- Phase B 480×320 模式下不再初始化后台隐藏的 kawaii 脸画布（且若 `SetupFace()` 被调用也会通过 `face_set_paused(true)` 暂停），避免 24/7 无效 PSRAM 与 CPU 占用。
 
 ### 触摸过滤修正（D1 幽灵死区 / D2 长按假 click）
 
@@ -126,8 +128,8 @@ idf.py flash
   `reason=stale ... HOLD (LVGL stays pressed, no release)`，**不合成 RELEASED、不写 release 时间戳**；
   LVGL 保持 pressed，直到面板真的 `raw_points==0`（真实抬手）才释放，且只产生一次 CLICKED。
   原 `kForceReleaseMs` 合成抬手已删除，不再出现“按住 2 s 后延迟 toggle”。
-- RAW 诊断固件已归档；本版保留紧凑的 indev/过滤心跳（`CHD_TOUCH_LOG_INDEV=1`，状态变化一行，
-  静默时 5 s/10 s 一行）；需要完全静默时置 0。
+- RAW 诊断固件已归档；生产默认关闭 indev 轮询心跳（`CHD_TOUCH_LOG_INDEV=0`、`CHD_TOUCH_DIAG=0`），
+  需要现场抓触摸诊断时再将对应宏置 1。
 - **已知风险**：若面板“长时报点但不释放”，D2 会让 LVGL 保持 pressed（不再合成 release）；
   已知恢复方式 = 重启。现场看心跳 `kept_last=1` / `state=PRESSED` 判断；下次触摸改动可再加 20 s watchdog
   （本次不加，避免改变已验证行为）。

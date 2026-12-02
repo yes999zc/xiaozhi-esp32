@@ -53,8 +53,8 @@
 #define CHD_TOUCH_DIAG              0
 // Log what LVGL itself sees, from inside the read wrapper (no extra reader, no
 // extra I2C traffic). Prints only on (pressed, points, x, y) changes, plus one
-// heartbeat every 10 s with the object currently being pressed.
-#define CHD_TOUCH_LOG_INDEV         1
+// heartbeat every 10 s with the object currently being pressed. Off in production.
+#define CHD_TOUCH_LOG_INDEV         0
 // Point filtering in the read wrapper (task-29, final layer).
 // The FT5x06 driver reports RAW portrait coordinates (320x480) and never applies
 // swap_xy/mirror, so on this landscape 480x320 panel every point lands outside

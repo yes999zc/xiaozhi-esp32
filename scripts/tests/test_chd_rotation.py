@@ -1,3 +1,6 @@
+import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -5,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "main/boards/chd/chd-esp32s3-box/icm42607.h"
+CXX_CMD = shlex.split(os.environ.get("CXX", "c++"))
 
 HARNESS = r"""
 #include <cassert>
@@ -104,13 +108,14 @@ int main() {
 
 
 class ChdRotationTests(unittest.TestCase):
+    @unittest.skipUnless(CXX_CMD and shutil.which(CXX_CMD[0]), "requires a host C++ compiler")
     def test_screen_rotation_controller(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "test_rot.cc"
             exe = Path(tmp) / "test_rot"
             src.write_text(HARNESS, encoding="utf-8")
             subprocess.run(
-                ["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                CXX_CMD + ["-std=c++20", "-Wall", "-Wextra", "-Werror",
                  f"-I{HEADER.parent}", str(src), "-o", str(exe)],
                 check=True,
             )

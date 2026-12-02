@@ -447,7 +447,9 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        if (protocol_) {
+            protocol_->CloseAudioChannel();
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -1014,11 +1016,35 @@ void Application::HandleMuteStateChanged(const MuteStatus& status) {
             ESP_LOGW(TAG, "mute: capture/uplink held (muted=%d sync=%d)",
                      status.muted ? 1 : 0, static_cast<int>(status.state));
         } else {
-            // Restore the wake engine regardless of the current state: a mute
-            // cycle can end while the state machine is still listening or
-            // speaking, and gating this on idle left the wake word off.
-            audio_service_.EnableWakeWordDetection(true);
-            ESP_LOGI(TAG, "mute: server-confirmed unmuted, wake word restored");
+            // Restore wake word detection only in states where wake word is allowed;
+            // never enable it during WifiConfiguring, Upgrading, or AudioTesting.
+            const auto state = GetDeviceState();
+            switch (state) {
+                case kDeviceStateIdle:
+                    audio_service_.EnableWakeWordDetection(true);
+                    ESP_LOGI(TAG, "mute: server-confirmed unmuted, wake word restored (idle)");
+                    break;
+                case kDeviceStateSpeaking:
+                case kDeviceStateNotifying:
+                    if (listening_mode_ != kListeningModeRealtime ||
+                        state == kDeviceStateNotifying) {
+                        audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+                    }
+                    ESP_LOGI(TAG, "mute: server-confirmed unmuted, wake word restored (%s)",
+                             DeviceStateMachine::GetStateName(state));
+                    break;
+                case kDeviceStateListening:
+                    ConfigureWakeWordForListening();
+                    ESP_LOGI(TAG, "mute: server-confirmed unmuted, wake word configured (listening)");
+                    break;
+                case kDeviceStateWifiConfiguring:
+                case kDeviceStateUpgrading:
+                case kDeviceStateAudioTesting:
+                default:
+                    ESP_LOGI(TAG, "mute: server-confirmed unmuted in state=%s (wake word kept off)",
+                             DeviceStateMachine::GetStateName(state));
+                    break;
+            }
         }
     }
 
@@ -1112,7 +1138,7 @@ void Application::LogMuteHeartbeat() {
 
 void Application::ShowMuteBlockedNotice() {
     ESP_LOGI(TAG, "mute: dialogue/wake path blocked while muted");
-    Board::GetInstance().GetDisplay()->ShowNotification("已静音：点左侧按钮解除", 1500);
+    Board::GetInstance().GetDisplay()->ShowNotification("麦克风已静音，请先解除静音", 1500);
 }
 
 MuteUiState Application::MapMuteStatus(const MuteStatus& status) {
@@ -1826,6 +1852,12 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
           Lang::Sounds::OGG_UPGRADE);
     vTaskDelay(pdMS_TO_TICKS(3000));
 
+    const DeviceState state_before_upgrade = GetDeviceState();
+    if (state_before_upgrade == kDeviceStateConnecting ||
+        state_before_upgrade == kDeviceStateListening ||
+        state_before_upgrade == kDeviceStateSpeaking) {
+        SetDeviceState(kDeviceStateIdle);
+    }
     SetDeviceState(kDeviceStateUpgrading);
 
     std::string message = std::string(Lang::Strings::NEW_VERSION) + version_info;
@@ -1852,6 +1884,11 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
               Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
+        // Never remain stuck in kDeviceStateUpgrading: return to Activating if
+        // invoked during boot activation, or Idle for manual upgrades (the Idle
+        // handler respects AudioService::IsMuteHeld()).
+        SetDeviceState(state_before_upgrade == kDeviceStateActivating ? kDeviceStateActivating
+                                                                      : kDeviceStateIdle);
         return false;
     } else {
         // Upgrade success, reboot immediately

@@ -6,6 +6,23 @@
 
 #define TAG "BoxAudioCodec"
 
+namespace {
+
+template <typename Fn>
+esp_err_t RetryCodecI2cOnTimeout(const char* op, Fn&& fn) {
+    esp_err_t err = fn();
+    if (err == ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "%s timed out on shared I2C, retrying once", op);
+        err = fn();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "%s failed: %s (0x%x)", op, esp_err_to_name(err), static_cast<unsigned>(err));
+    }
+    return err;
+}
+
+}  // namespace
+
 BoxAudioCodec::BoxAudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
                              gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                              gpio_num_t din, gpio_num_t pa_pin, uint8_t es8311_addr,
@@ -82,9 +99,9 @@ BoxAudioCodec::BoxAudioCodec(void* i2c_master_handle, int input_sample_rate, int
 }
 
 BoxAudioCodec::~BoxAudioCodec() {
-    ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_close(output_dev_));
     esp_codec_dev_delete(output_dev_);
-    ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_close(input_dev_));
     esp_codec_dev_delete(input_dev_);
 
     audio_codec_delete_codec_if(in_codec_if_);
@@ -186,7 +203,8 @@ void BoxAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_
 }
 
 void BoxAudioCodec::SetOutputVolume(int volume) {
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, volume));
+    RetryCodecI2cOnTimeout("esp_codec_dev_set_out_vol",
+                           [&]() { return esp_codec_dev_set_out_vol(output_dev_, volume); });
     AudioCodec::SetOutputVolume(volume);
 }
 
@@ -206,18 +224,27 @@ void BoxAudioCodec::EnableInput(bool enable) {
         if (input_reference_) {
             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
         }
-        ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
+        if (RetryCodecI2cOnTimeout("esp_codec_dev_open(in)",
+                                   [&]() { return esp_codec_dev_open(input_dev_, &fs); }) !=
+            ESP_OK) {
+            return;
+        }
+        RetryCodecI2cOnTimeout("esp_codec_dev_set_in_channel_gain(mic)", [&]() {
+            return esp_codec_dev_set_in_channel_gain(
+                input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_);
+        });
         if (input_reference_ && reference_gain_channel_ >= 0) {
             // ES7210 gain masks use physical MIC numbering, which differs
             // from the TDM slot order (MIC1, MIC3, MIC2, MIC4).
-            ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-                input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(reference_gain_channel_),
-                reference_gain_));
+            RetryCodecI2cOnTimeout("esp_codec_dev_set_in_channel_gain(ref)", [&]() {
+                return esp_codec_dev_set_in_channel_gain(
+                    input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(reference_gain_channel_),
+                    reference_gain_);
+            });
         }
     } else {
-        ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
+        RetryCodecI2cOnTimeout("esp_codec_dev_close(in)",
+                               [&]() { return esp_codec_dev_close(input_dev_); });
     }
     AudioCodec::EnableInput(enable);
 }
@@ -236,10 +263,16 @@ void BoxAudioCodec::EnableOutput(bool enable) {
             .sample_rate = (uint32_t)output_sample_rate_,
             .mclk_multiple = 0,
         };
-        ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+        if (RetryCodecI2cOnTimeout("esp_codec_dev_open(out)",
+                                   [&]() { return esp_codec_dev_open(output_dev_, &fs); }) !=
+            ESP_OK) {
+            return;
+        }
+        RetryCodecI2cOnTimeout("esp_codec_dev_set_out_vol",
+                               [&]() { return esp_codec_dev_set_out_vol(output_dev_, output_volume_); });
     } else {
-        ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
+        RetryCodecI2cOnTimeout("esp_codec_dev_close(out)",
+                               [&]() { return esp_codec_dev_close(output_dev_); });
     }
     AudioCodec::EnableOutput(enable);
 }

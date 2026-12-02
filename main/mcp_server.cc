@@ -15,6 +15,7 @@
 #include "application.h"
 #include "board.h"
 #include "display.h"
+#include "input_validation.h"
 #include "lvgl_image.h"
 #include "lvgl_theme.h"
 #include "settings.h"
@@ -148,8 +149,11 @@ void McpServer::AddUserOnlyTools() {
         "reboot the device.",
         PropertyList({Property("url", kPropertyTypeString,
                                "The URL of the firmware binary file to download and install")}),
-        [this](const PropertyList& properties) -> ReturnValue {
+        [this](const PropertyList& properties) -> ToolResult {
             auto url = properties["url"].value<std::string>();
+            if (!xiaozhi::IsValidHttpUrl(url)) {
+                return std::unexpected("Invalid firmware URL: must be http:// or https://");
+            }
             ESP_LOGI(TAG, "User requested firmware upgrade from URL: %s", url.c_str());
 
             auto& app = Application::GetInstance();
@@ -184,6 +188,9 @@ void McpServer::AddUserOnlyTools() {
                           Property("quality", kPropertyTypeInteger, 80, 1, 100)}),
             [display](const PropertyList& properties) -> ToolResult {
                 auto url = properties["url"].value<std::string>();
+                if (!xiaozhi::IsValidHttpUrl(url)) {
+                    return std::unexpected("Invalid snapshot URL: must be http:// or https://");
+                }
                 auto quality = properties["quality"].value<int>();
 
                 std::string jpeg_data;
@@ -197,6 +204,7 @@ void McpServer::AddUserOnlyTools() {
                 std::string boundary = "----ESP32_SCREEN_SNAPSHOT_BOUNDARY";
 
                 auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                http->SetTimeout(10000);
                 http->SetHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
                 if (auto opened = http->Open("POST", url); !opened) {
                     return std::unexpected("Failed to open URL: " + url + " (" +
@@ -250,9 +258,11 @@ void McpServer::AddUserOnlyTools() {
 
                 auto upload_status = http->GetStatusCode();
                 if (!upload_status) {
+                    http->Close();
                     return std::unexpected(upload_status.error().ToString());
                 }
                 if (*upload_status != 200) {
+                    http->Close();
                     return std::unexpected("Unexpected status code: " +
                                            std::to_string(*upload_status));
                 }
@@ -267,7 +277,11 @@ void McpServer::AddUserOnlyTools() {
             PropertyList({Property("url", kPropertyTypeString)}),
             [display](const PropertyList& properties) -> ToolResult {
                 auto url = properties["url"].value<std::string>();
+                if (!xiaozhi::IsValidHttpUrl(url)) {
+                    return std::unexpected("Invalid image URL: must be http:// or https://");
+                }
                 auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                http->SetTimeout(10000);
 
                 if (auto opened = http->Open("GET", url); !opened) {
                     return std::unexpected("Failed to open URL: " + url + " (" +
@@ -286,7 +300,8 @@ void McpServer::AddUserOnlyTools() {
 
                 size_t content_length = http->GetBodyLength();
                 constexpr size_t kMaxPreviewImageBytes = 2 * 1024 * 1024;
-                if (content_length == 0 || content_length > kMaxPreviewImageBytes) {
+                if (content_length < xiaozhi::kMinPreviewImageBytes ||
+                    content_length > kMaxPreviewImageBytes) {
                     http->Close();
                     return std::unexpected("Invalid image size (" +
                                            std::to_string(content_length) + " bytes): " + url);
@@ -306,21 +321,37 @@ void McpServer::AddUserOnlyTools() {
                         http->Close();
                         return std::unexpected("Failed to download image: " + url);
                     }
+                    if (*ret < 0) {
+                        http->Close();
+                        return std::unexpected("Read error while downloading image: " + url);
+                    }
                     if (*ret == 0) {
                         break;
                     }
-                    total_read += *ret;
+                    total_read += static_cast<size_t>(*ret);
                 }
                 http->Close();
-                if (total_read != content_length) {
+                if (total_read != content_length || total_read < xiaozhi::kMinPreviewImageBytes) {
                     return std::unexpected("Truncated image download (" +
                                            std::to_string(total_read) + "/" +
                                            std::to_string(content_length) + "): " + url);
                 }
 
+                std::string header_error;
+                if (!xiaozhi::ValidatePreviewImageHeader(
+                        reinterpret_cast<const uint8_t*>(data.get()), total_read, &header_error)) {
+                    return std::unexpected("Rejected preview image (" + header_error + "): " + url);
+                }
+
                 auto image = std::make_unique<LvglAllocatedImage>(data.release(), total_read);
                 if (!image->IsValid()) {
                     return std::unexpected("Downloaded image is invalid: " + url);
+                }
+                const lv_img_dsc_t* dsc = image->image_dsc();
+                if (dsc == nullptr ||
+                    !xiaozhi::ValidateDecodedImageDimensions(dsc->header.w, dsc->header.h,
+                                                             &header_error)) {
+                    return std::unexpected("Rejected preview image (" + header_error + "): " + url);
                 }
                 display->SetPreviewImage(std::move(image));
                 return true;
@@ -333,8 +364,12 @@ void McpServer::AddUserOnlyTools() {
     // layout)
     AddUserOnlyTool("self.assets.set_download_url", "Set the download url for the assets",
                     PropertyList({Property("url", kPropertyTypeString)}),
-                    [](const PropertyList& properties) -> ReturnValue {
+                    [](const PropertyList& properties) -> ToolResult {
                         auto url = properties["url"].value<std::string>();
+                        if (!xiaozhi::IsValidHttpUrl(url)) {
+                            return std::unexpected(
+                                "Invalid assets download URL: must be http:// or https://");
+                        }
                         Settings settings("assets", true);
                         settings.SetString("download_url", url);
                         return true;
@@ -491,7 +526,12 @@ void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) 
             ReplyError(id_int, -32602, "Invalid arguments: expected object", response_sender);
             return;
         }
-        DoToolCall(id_int, std::string(tool_name->valuestring), tool_arguments,
+        bool allow_user_only = false;
+        auto with_user_tools = cJSON_GetObjectItem(params, "withUserTools");
+        if (cJSON_IsBool(with_user_tools)) {
+            allow_user_only = cJSON_IsTrue(with_user_tools);
+        }
+        DoToolCall(id_int, std::string(tool_name->valuestring), tool_arguments, allow_user_only,
                    std::move(response_sender));
     } else {
         ESP_LOGE(TAG, "Method not implemented: %s", method_str.c_str());
@@ -604,7 +644,7 @@ void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_o
 }
 
 void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,
-                           ResponseSender response_sender) {
+                           bool allow_user_only, ResponseSender response_sender) {
     auto tool_iter = std::find_if(tools_.begin(), tools_.end(), [&tool_name](const auto& tool) {
         return tool->name() == tool_name;
     });
@@ -616,6 +656,11 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
     }
 
     McpTool* tool = tool_iter->get();
+    if (tool->user_only() && !allow_user_only) {
+        ESP_LOGW(TAG, "tools/call: Unauthorized user-only tool call: %s", tool_name.c_str());
+        ReplyError(id, -32603, "Tool requires user authorization: " + tool_name, response_sender);
+        return;
+    }
     PropertyList arguments = tool->properties();
     for (auto& argument : arguments) {
         bool found = false;

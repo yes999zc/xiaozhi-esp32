@@ -11,7 +11,7 @@ jobs:
           # PRIVACY_TERMS repository secret: a public workflow must not publish them.
           PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
         run: |
-          pattern='192\.168\.[0-9]+\.[0-9]+'
+          pattern='192\.168\.[0-9]+\.[0-9]+|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)|/Users/[A-Za-z0-9._-]+|CONFIG_XIAOZHI_DEVICE_TOKEN="[^"]+"'
           if [ -n "$PRIVACY_TERMS" ]; then pattern="$pattern|$PRIVACY_TERMS"; fi
           hits=$(git grep -nIE "$pattern" -- . ':!.github/workflows/privacy-scan.yml' || true)
           # Upstream docs examples explicitly allowed by the release gate.

@@ -1,3 +1,6 @@
+import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -5,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "main/boards/chd/chd-esp32s3-box/server_link_ui.h"
+CXX_CMD = shlex.split(os.environ.get("CXX", "c++"))
 
 HARNESS = r"""
 #include <cassert>
@@ -53,14 +57,15 @@ int main() {
 
 
 class TestChdServerLinkUi(unittest.TestCase):
+    @unittest.skipUnless(CXX_CMD and shutil.which(CXX_CMD[0]), "requires a host C++ compiler")
     def test_server_link_visual_states(self):
         self.assertTrue(HEADER.is_file(), f"missing {HEADER}")
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "test_server_link_ui.cc"
             exe = Path(tmp) / "test_server_link_ui"
             src.write_text(HARNESS, encoding="utf-8")
-            compile_cmd = [
-                "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            compile_cmd = CXX_CMD + [
+                "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 f"-I{HEADER.parent}", str(src), "-o", str(exe),
             ]
             res = subprocess.run(compile_cmd, capture_output=True, text=True)

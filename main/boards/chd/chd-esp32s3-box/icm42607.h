@@ -258,13 +258,17 @@ public:
     bool ready() const { return ready_; }
     uint8_t addr() const { return addr_; }
     uint8_t who_am_i() const { return who_am_i_; }
+    esp_err_t last_err() const { return last_err_; }
 
     bool ReadAccelMg(int16_t* ax_mg, int16_t* ay_mg, int16_t* az_mg) {
         if (!ready_ || dev_ == nullptr || ax_mg == nullptr || ay_mg == nullptr || az_mg == nullptr) {
+            last_err_ = ESP_ERR_INVALID_STATE;
             return false;
         }
         uint8_t buf[6] = {0};
-        if (!ReadRegs(dev_, kRegAccelDataX1, buf, sizeof(buf))) {
+        const esp_err_t err = ReadRegsErr(dev_, kRegAccelDataX1, buf, sizeof(buf));
+        last_err_ = err;
+        if (err != ESP_OK) {
             return false;
         }
         const int16_t rx = static_cast<int16_t>((static_cast<uint16_t>(buf[0]) << 8) | buf[1]);
@@ -272,6 +276,7 @@ public:
         const int16_t rz = static_cast<int16_t>((static_cast<uint16_t>(buf[4]) << 8) | buf[5]);
         // 0x8000 (-32768) is the ICM-42607 "invalid / not ready" sentinel.
         if (rx == INT16_MIN || ry == INT16_MIN || rz == INT16_MIN) {
+            last_err_ = ESP_ERR_NOT_FINISHED;
             return false;
         }
         *ax_mg = static_cast<int16_t>((static_cast<int32_t>(rx) * 1000) / kLsbPerG);
@@ -286,14 +291,19 @@ private:
         return i2c_master_transmit(dev, payload, sizeof(payload), 25) == ESP_OK;
     }
 
+    static esp_err_t ReadRegsErr(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* out, size_t len) {
+        return i2c_master_transmit_receive(dev, &reg, 1, out, len, 25);
+    }
+
     static bool ReadRegs(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* out, size_t len) {
-        return i2c_master_transmit_receive(dev, &reg, 1, out, len, 25) == ESP_OK;
+        return ReadRegsErr(dev, reg, out, len) == ESP_OK;
     }
 
     i2c_master_dev_handle_t dev_ = nullptr;
     uint8_t addr_ = 0;
     uint8_t who_am_i_ = 0;
     bool ready_ = false;
+    esp_err_t last_err_ = ESP_OK;
 };
 #endif  // ESP_PLATFORM
 

@@ -1,7 +1,9 @@
 #pragma once
+#include <atomic>
 #include <vector>
 #include <functional>
 
+#include <esp_log.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
@@ -13,29 +15,29 @@
 
 class PowerManager {
 private:
-    esp_timer_handle_t timer_handle_;
+    esp_timer_handle_t timer_handle_ = nullptr;
     std::function<void(bool)> on_charging_status_changed_;
     std::function<void(bool)> on_low_battery_status_changed_;
 
     gpio_num_t charging_pin_ = GPIO_NUM_48;
     std::vector<uint16_t> adc_values_;
-    uint32_t battery_level_ = 80;
-    bool is_charging_ = false;
+    std::atomic<uint32_t> battery_level_{80};
+    std::atomic<bool> is_charging_{false};
     bool is_low_battery_ = false;
     int ticks_ = 0;
     const int kBatteryAdcInterval = 60;
     const int kBatteryAdcDataCount = 3;
     const int kLowBatteryLevel = 20;
 
-    adc_oneshot_unit_handle_t adc_handle_;
+    adc_oneshot_unit_handle_t adc_handle_ = nullptr;
 
     void CheckBatteryStatus() {
         // Get charging status
         bool new_charging_status = (gpio_get_level(charging_pin_) == 0);
-        if (new_charging_status != is_charging_) {
-            is_charging_ = new_charging_status;
+        if (new_charging_status != is_charging_.load(std::memory_order_relaxed)) {
+            is_charging_.store(new_charging_status, std::memory_order_relaxed);
             if (on_charging_status_changed_) {
-                on_charging_status_changed_(is_charging_);
+                on_charging_status_changed_(new_charging_status);
             }
             ReadBatteryAdcData();
             return;
@@ -55,8 +57,16 @@ private:
     }
 
     void ReadBatteryAdcData() {
-        int adc_value;
-        ESP_ERROR_CHECK(adc_oneshot_read(adc_handle_, ADC_CHANNEL_0, &adc_value));      // 14
+        if (adc_handle_ == nullptr) {
+            return;
+        }
+        int adc_value = 0;
+        esp_err_t err = adc_oneshot_read(adc_handle_, ADC_CHANNEL_0, &adc_value);      // 14
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG_PWR, "adc_oneshot_read failed: %s (0x%x)",
+                     esp_err_to_name(err), static_cast<unsigned>(err));
+            return;
+        }
 
         ESP_LOGI(TAG_PWR, "adc_value %d", adc_value);
 
@@ -84,27 +94,29 @@ private:
             {2430, 100}
         };
 
+        uint32_t computed_level = battery_level_.load(std::memory_order_relaxed);
         // 低于最低值时
         if (average_adc < levels[0].adc) {
-            battery_level_ = 0;
+            computed_level = 0;
         }
         // 高于最高值时
         else if (average_adc >= levels[5].adc) {
-            battery_level_ = 100;
+            computed_level = 100;
         } else {
             // 线性插值计算中间值
             for (int i = 0; i < 5; i++) {
                 if (average_adc >= levels[i].adc && average_adc < levels[i+1].adc) {
                     float ratio = static_cast<float>(average_adc - levels[i].adc) / (levels[i+1].adc - levels[i].adc);
-                    battery_level_ = levels[i].level + ratio * (levels[i+1].level - levels[i].level);
+                    computed_level = levels[i].level + ratio * (levels[i+1].level - levels[i].level);
                     break;
                 }
             }
         }
+        battery_level_.store(computed_level, std::memory_order_relaxed);
 
         // Check low battery status
         if (adc_values_.size() >= kBatteryAdcDataCount) {
-            bool new_low_battery_status = battery_level_ <= kLowBatteryLevel;
+            bool new_low_battery_status = computed_level <= static_cast<uint32_t>(kLowBatteryLevel);
             if (new_low_battery_status != is_low_battery_) {
                 is_low_battery_ = new_low_battery_status;
                 if (on_low_battery_status_changed_) {
@@ -113,7 +125,8 @@ private:
             }
         }
 
-        ESP_LOGI(TAG_PWR, "ADC value: %d average: %ld level: %ld", adc_value, average_adc, battery_level_);
+        ESP_LOGI(TAG_PWR, "ADC value: %d average: %ld level: %lu", adc_value, average_adc,
+                 static_cast<unsigned long>(computed_level));
     }
 
 public:
@@ -127,21 +140,7 @@ public:
         io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
         gpio_config(&io_conf);
 
-        // 创建电池电量检查定时器
-        esp_timer_create_args_t timer_args = {
-            .callback = [](void* arg) {
-                PowerManager* self = static_cast<PowerManager*>(arg);
-                self->CheckBatteryStatus();
-            },
-            .arg = this,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "battery_check_timer",
-            .skip_unhandled_events = true,
-        };
-        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_handle_));
-        ESP_ERROR_CHECK(esp_timer_start_periodic(timer_handle_, 1000000));
-
-        // 初始化 ADC
+        // 先初始化 ADC 再启动定时器，避免回调在 adc_handle_ 未就绪时触发
         adc_oneshot_unit_init_cfg_t init_config = {
             .unit_id = ADC_UNIT_1,
             .ulp_mode = ADC_ULP_MODE_DISABLE,
@@ -154,6 +153,20 @@ public:
         };
         ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle_, ADC_CHANNEL_0, &chan_config));      // IO14
         ReadBatteryAdcData();
+
+        // 创建并启动电池电量检查定时器
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                PowerManager* self = static_cast<PowerManager*>(arg);
+                self->CheckBatteryStatus();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "battery_check_timer",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_handle_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(timer_handle_, 1000000));
     }
 
     ~PowerManager() {
@@ -167,18 +180,18 @@ public:
     }
 
     bool IsCharging() { // 如果电量已经满了，则不再显示充电中
-        if (battery_level_ == 100) {
+        if (battery_level_.load(std::memory_order_relaxed) == 100) {
             return false;
         }
-        return is_charging_;
+        return is_charging_.load(std::memory_order_relaxed);
     }
 
     bool IsDischarging() { // 没有区分充电和放电，所以直接返回相反状态
-        return !is_charging_;
+        return !is_charging_.load(std::memory_order_relaxed);
     }
 
     uint8_t GetBatteryLevel() {
-        return battery_level_;
+        return static_cast<uint8_t>(battery_level_.load(std::memory_order_relaxed));
     }
 
     void OnLowBatteryStatusChanged(std::function<void(bool)> callback) {
