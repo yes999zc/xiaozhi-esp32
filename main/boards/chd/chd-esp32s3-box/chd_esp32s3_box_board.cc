@@ -19,6 +19,7 @@
 #include <mutex>
 
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
@@ -190,6 +191,9 @@ public:
     bool media_active_ = false;
     bool phase_b_built_ = false;
     bool dot_breathing_ = false;
+    bool link_ui_initialized_ = false;
+    chd::ServerLinkVisual last_link_visual_ = chd::ServerLinkVisual::kOffline;
+    bool last_link_muted_ = false;
     uint8_t phase_b_ticks_ = 0;
     UiLogLine phase_b_lines_[10];  // snapshot buffer: keep it off the LVGL timer stack
     lv_timer_t* type_timer_ = nullptr;
@@ -1352,6 +1356,9 @@ public:
     }
 
     void StopDotBreathing() {
+        if (!dot_breathing_) {
+            return;
+        }
         dot_breathing_ = false;
         if (hermes_dot_ != nullptr && lv_obj_is_valid(hermes_dot_)) {
             lv_anim_del(hermes_dot_, nullptr);
@@ -1448,11 +1455,18 @@ public:
         return chd::ResolveServerLinkVisual(wifi_up, ws_up, IsControlServerSynced());
     }
 
-    void UpdateServerLinkUi() {
+    void UpdateServerLinkUi(bool force = false) {
         const chd::ServerLinkVisual link_visual = CurrentServerLinkVisual();
+        const bool muted = mute_ui_state_ == MuteUiState::kMuted ||
+                           (mute_ui_state_ == MuteUiState::kFailed && mute_last_confirmed_);
+        if (!force && link_ui_initialized_ &&
+            link_visual == last_link_visual_ && muted == last_link_muted_) {
+            return;
+        }
+        link_ui_initialized_ = true;
+        last_link_visual_ = link_visual;
+        last_link_muted_ = muted;
         if (hermes_avatar_ != nullptr && lv_obj_is_valid(hermes_avatar_)) {
-            const bool muted = mute_ui_state_ == MuteUiState::kMuted ||
-                               (mute_ui_state_ == MuteUiState::kFailed && mute_last_confirmed_);
             lv_obj_set_style_opa(hermes_avatar_,
                                  chd::ServerLinkAvatarOpacity(link_visual, muted), 0);
         }
@@ -2830,6 +2844,24 @@ static void IndevActTimerCb(lv_timer_t* timer) {
 // 2026-11-02 boot loop. Report "no points" instead: a missed frame is harmless,
 // a reboot loop is not.
 static int64_t s_touch_last_err_log_us = 0;
+static int64_t s_i2c_last_reset_us = 0;
+static uint32_t s_touch_err_streak = 0;
+static i2c_master_bus_handle_t s_shared_i2c_bus = nullptr;
+
+// Recover the shared I2C port 1 bus (FT6336 + ICM-42607 + ES8311 + ES7210)
+// if a slave stretches SCL or leaves the FSM wedged, rate-limited to once/5 s.
+static void TryResetSharedI2cBus(const char* source) {
+    if (s_shared_i2c_bus == nullptr) {
+        return;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - s_i2c_last_reset_us < 5 * 1000 * 1000) {
+        return;
+    }
+    s_i2c_last_reset_us = now_us;
+    const esp_err_t rerr = i2c_master_bus_reset(s_shared_i2c_bus);
+    ESP_LOGW("CHD_I2C", "shared I2C bus reset (%s) -> %s", source, esp_err_to_name(rerr));
+}
 
 static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
     s_touch_indev_reads = s_touch_indev_reads + 1;  // volatile: C++20 forbids ++
@@ -2838,6 +2870,11 @@ static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
     if (err != ESP_OK) {
         if (tp != nullptr) {
             tp->data.points = 0;   // never report a stale press
+        }
+        ++s_touch_err_streak;
+        if (s_touch_err_streak >= 3) {
+            s_touch_err_streak = 0;
+            TryResetSharedI2cBus("touch");
         }
         const int64_t now_us = esp_timer_get_time();
         if (now_us - s_touch_last_err_log_us > 5 * 1000 * 1000) {
@@ -2848,6 +2885,7 @@ static esp_err_t TouchCountedRead(esp_lcd_touch_handle_t tp) {
         }
         return ESP_OK;
     }
+    s_touch_err_streak = 0;
 #if CHD_TOUCH_PHANTOM_FILTER
     if (err == ESP_OK) {
         TouchFilterApply(tp);
@@ -3041,6 +3079,8 @@ private:
     bool base_mirror_y_ = false;
     bool display_mode_portrait_ = false;
     chd::Icm42607 imu_;
+    uint8_t imu_err_streak_ = 0;
+    uint8_t imu_backoff_ticks_ = 0;
     mutable std::mutex rotation_mutex_;
     chd::ScreenRotationController rotation_ctrl_{chd::ScreenRotationController::Config{}};
     Esp32Camera* camera_;
@@ -3075,6 +3115,7 @@ private:
             },
         };
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
+        s_shared_i2c_bus = i2c_bus_;
     }
 
     void InitializeSpi() {
@@ -3262,6 +3303,7 @@ private:
         cfg.lcd_cmd_bits = 8;
         cfg.flags.disable_control_phase = 1;
         cfg.scl_speed_hz = 400000;
+        cfg.transaction_timeout_ms = 50;
         esp_err_t err = esp_lcd_new_panel_io_i2c(i2c_bus_, &cfg, &io);
         if (err != ESP_OK) {
             ESP_LOGW("CHD_TOUCH", "addr 0x38: cannot create i2c io: %s (0x%x)",
@@ -3337,6 +3379,7 @@ private:
 	    };
 
         tp_io_config.scl_speed_hz = 400 * 1000;
+        tp_io_config.transaction_timeout_ms = 50;
         ESP_LOGI(TAG, "Initialize touch controller");
 
         esp_err_t ret = esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle);
@@ -3435,6 +3478,9 @@ private:
             .flags = {.disable_control_phase = 1,}
         };
         tp_io_config.scl_speed_hz = 400000;
+        // ESP-IDF defaults transaction_timeout_ms==0 to -1 (infinite wait),
+        // which freezes the LVGL task forever if a shared I2C glitch stalls.
+        tp_io_config.transaction_timeout_ms = 50;
 
         // Cold boot: give the controller up to ~1 s to answer before handing the
         // handle to LVGL. Without touch the device still works (BOOT/voice/OTA).
@@ -3678,10 +3724,26 @@ private:
         if (!imu_.ready()) {
             return;
         }
-        int16_t ax = 0, ay = 0, az = 0;
-        if (!imu_.ReadAccelMg(&ax, &ay, &az)) {
+        {
+            std::lock_guard<std::mutex> lock(rotation_mutex_);
+            if (rotation_ctrl_.mode() != chd::ScreenRotationMode::kAuto) {
+                return;
+            }
+        }
+        if (imu_backoff_ticks_ > 0) {
+            --imu_backoff_ticks_;
             return;
         }
+        int16_t ax = 0, ay = 0, az = 0;
+        if (!imu_.ReadAccelMg(&ax, &ay, &az)) {
+            if (++imu_err_streak_ >= 3) {
+                imu_err_streak_ = 0;
+                imu_backoff_ticks_ = 10;  // 10 x 500 ms = 5 s cooldown
+                TryResetSharedI2cBus("imu");
+            }
+            return;
+        }
+        imu_err_streak_ = 0;
         bool changed = false;
         bool rotated = false;
         {
@@ -3706,7 +3768,7 @@ private:
                                                    : chd::GravityAxis::kAxisY;
         cfg.rotated180_when_positive = false;
         cfg.tilt_threshold_mg = 500;
-        cfg.debounce_samples = 3;
+        cfg.debounce_samples = 2;  // 2 x 500 ms = ~1.0 s steady hold
         cfg.default_rotated_180 = true;
 
         Settings settings("chd_esp_box3", false);
@@ -3746,7 +3808,7 @@ private:
                  have_sample ? 1 : 0, ax, ay, az);
 
         if (imu_ok && touch_display_ != nullptr) {
-            touch_display_->StartRotationTimer(250, [this]() { PollImuRotation(); });
+            touch_display_->StartRotationTimer(500, [this]() { PollImuRotation(); });
         }
     }
 
@@ -3965,6 +4027,7 @@ public:
     ChdEsp32s3BoxBoard() : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, GPIO_NUM_NC, 0),
         boot_button_(GPIO_NUM_0, false, 3000, 0, false),
         display_(nullptr), touch_display_(nullptr) {
+        ESP_LOGI("CHD_BOOT", "reset_reason=%d", static_cast<int>(esp_reset_reason()));
         InitializeI2c();
         InitializeSpi();
         InitializeDisplay();

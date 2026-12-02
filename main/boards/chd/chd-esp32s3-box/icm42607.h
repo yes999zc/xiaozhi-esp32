@@ -283,11 +283,11 @@ public:
 private:
     static bool WriteReg(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val) {
         const uint8_t payload[2] = {reg, val};
-        return i2c_master_transmit(dev, payload, sizeof(payload), 50) == ESP_OK;
+        return i2c_master_transmit(dev, payload, sizeof(payload), 25) == ESP_OK;
     }
 
     static bool ReadRegs(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* out, size_t len) {
-        return i2c_master_transmit_receive(dev, &reg, 1, out, len, 50) == ESP_OK;
+        return i2c_master_transmit_receive(dev, &reg, 1, out, len, 25) == ESP_OK;
     }
 
     i2c_master_dev_handle_t dev_ = nullptr;
