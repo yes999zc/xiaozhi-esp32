@@ -1,11 +1,13 @@
-# Xiaozhi ESP32 — Persona Fork
+# Desk Mate Firmware (Xiaozhi ESP32 Fork)
 
 [English](#english) | [中文](#中文)
 
-A fork of the open-source **XiaoZhi ESP32** firmware, focused on a small
-ESP32-S3 desk terminal: board configuration, paper-and-ink UI, expression
-states, and a full-screen media layer. The upstream firmware, board matrix,
-protocols, and documentation remain the foundation of this project.
+A fork of the open-source **XiaoZhi ESP32** firmware powering
+[**Desk Mate / 桌面伙伴**](https://github.com/yes999zc/esp32-voice-entry):
+ESP32-S3 board support, paper-and-ink Persona UI, ICM-42607 gravity
+auto-rotation, a 240×240 Desk Mate Cube interface, device pairing, and security
+hardening. The upstream firmware, board matrix, protocols, and documentation
+remain the foundation of this project.
 
 ---
 
@@ -13,15 +15,33 @@ protocols, and documentation remain the foundation of this project.
 
 ### What this fork adds
 
-- Board configuration for an ESP32-S3 3.5-inch desk terminal.
-- Persona UI v2: A/B/C information views, six expression states, an idle dino
-  strip, and a 480×320 dino game view.
-- Full-screen media preview for images and screenshots, with tap or timeout
-  dismissal.
-- Small integration fixes kept close to the board layer.
+- **3.5-inch Desk Terminal (`chd-esp32s3-box-lcd35`)**:
+  - Persona UI v2: A/B/C information views, six expression states, idle dino
+    strip, 480×320 dino game view, and full-screen PNG media preview.
+  - **ICM-42607-P IMU 0°/180° auto-rotation**: hardware ST7796/ST7789 flip with
+    synchronized LVGL touch rotation, ±500 mg tilt dead-zone + 750 ms debounce,
+    NVS-persisted `auto` / `0` / `180` modes, and MCP tools
+    `self.screen.set_rotation` / `self.screen.get_rotation`.
+  - Touch I2C fault tolerance on cold boot, left/right tap zones, and BOOT key
+    wake.
+- **Desk Mate Cube (`nologo/xingzhi-cube-1.54tft-wifi`)**:
+  - Streamlined 240×240 companion screen with status, face, confirmed mute
+    state, and latest subtitle (see
+    [Cube board & button guide](main/boards/nologo/xingzhi-cube-1.54tft-wifi/README-desk-mate.md)).
+- **Security & reliability hardening**:
+  - Private device pairing token for WebSocket bearer authentication (public
+    releases ship unpaired with placeholder OTA URL `rui-ota.invalid`).
+  - Acknowledged remote wake, fail-closed boot-time mute sync, UTC+TZ OTA clock
+    handling, and strict bounds checking on OTA upgrades, `preview_image`, and
+    WebSocket frames.
 
 It is a firmware fork, not a replacement for upstream. Upstream supports many
 more chips, boards, transports, and languages.
+
+### Companion service
+
+Run the voice service, browser console (`/admin`), and device pairing helper
+from [**yes999zc/esp32-voice-entry**](https://github.com/yes999zc/esp32-voice-entry).
 
 ### Build
 
@@ -30,7 +50,9 @@ repository's build script.
 
 ```bash
 source /path/to/esp-idf/export.sh
-python3 scripts/build.py <board-directory> --name <variant-name> --language zh-CN
+python3 scripts/build.py chd/chd-esp32s3-box --name chd-esp32s3-box-lcd35 --language zh-CN
+# Or for Desk Mate Cube:
+python3 scripts/build.py nologo/xingzhi-cube-1.54tft-wifi --name desk-mate-cube --language zh-CN
 ```
 
 The build produces `build/merged-binary.bin` (full flash image),
@@ -41,7 +63,7 @@ Release assets and SHA-256 manifests are attached to the GitHub releases.
 
 Each release is cut from this fork's `main` and pinned by tag. See the
 [releases](https://github.com/yes999zc/xiaozhi-esp32/releases) page for the
-matching firmware images and manifests.
+latest firmware images and SHA-256 manifests.
 
 ### Acknowledgements
 
@@ -69,18 +91,29 @@ MIT. See [LICENSE](LICENSE) and the upstream license notices.
 
 ### 项目简介
 
-这是开源 **小智 ESP32** 固件的一个分支，聚焦一块 ESP32-S3 桌面终端：板级配置、
-纸墨风格 UI、表情状态和全屏媒体层。上游固件、板卡矩阵、协议和文档仍然是本项目
-的基础。
+这是开源 **小智 ESP32** 固件的 [**Desk Mate / 桌面伙伴**](https://github.com/yes999zc/esp32-voice-entry)
+定制分支，聚焦桌面 ESP32-S3 终端：板级支持、纸墨风格人格化 UI、ICM-42607
+重力感应自动旋转、240×240 Desk Mate Cube 界面、设备令牌配对以及安全加固。上游固件、
+板卡矩阵、协议和文档仍然是本项目的基础。
 
 ### 本分支增加的内容
 
-- ESP32-S3 3.5 英寸桌面终端的板级配置。
-- 人格化 UI v2：A/B/C 信息视图、六种表情状态、空闲恐龙条、480×320 恐龙游戏视图。
-- 图片和截图的全屏媒体预览，支持点击或超时关闭。
-- 少量贴近板级层的集成修复。
+- **3.5 英寸桌面终端（`chd-esp32s3-box-lcd35`）**：
+  - 人格化 UI v2：A/B/C 信息视图、六种表情状态、空闲恐龙条、480×320 恐龙游戏视图与全屏 PNG 媒体预览。
+  - **ICM-42607-P 重力感应 0° / 180° 自动旋转**：基于 LVGL 9 硬件翻转屏幕并自动同步触控坐标，支持 ±500 mg 倾角死区与 750 ms 防抖、NVS 持久化 `auto` / `0` / `180` 模式，以及 MCP 工具 `self.screen.set_rotation` / `self.screen.get_rotation`。
+  - 冷启动触摸 I2C 容错、左右分区点击与 BOOT 键短按唤醒。
+- **Desk Mate Cube（`nologo/xingzhi-cube-1.54tft-wifi`）**：
+  - 专为 240×240 屏幕设计的简洁伙伴界面（连接状态、表情、确认态静音标识、最新字幕，详见[Cube 板型与按键说明](main/boards/nologo/xingzhi-cube-1.54tft-wifi/README-desk-mate.md)）。
+- **安全与稳定性加固**：
+  - WebSocket 设备配对令牌鉴权（公开镜像均未配对且使用占位 OTA 地址 `rui-ota.invalid`）。
+  - 带回执的远程唤醒、启动期静音 fail-closed 同步、UTC + 时区时钟设置，以及 OTA 升级、`preview_image` 与 WebSocket 帧长度边界校验。
 
 这是固件分支，不是对上游的替代。上游支持更多芯片、板卡、传输方式和语言。
+
+### 配套服务端
+
+配套语音服务、网页控制台（`/admin`）和设备配对工具见
+[**yes999zc/esp32-voice-entry**](https://github.com/yes999zc/esp32-voice-entry)。
 
 ### 构建
 
@@ -88,7 +121,9 @@ MIT. See [LICENSE](LICENSE) and the upstream license notices.
 
 ```bash
 source /path/to/esp-idf/export.sh
-python3 scripts/build.py <board-directory> --name <variant-name> --language zh-CN
+python3 scripts/build.py chd/chd-esp32s3-box --name chd-esp32s3-box-lcd35 --language zh-CN
+# 或构建 Desk Mate Cube：
+python3 scripts/build.py nologo/xingzhi-cube-1.54tft-wifi --name desk-mate-cube --language zh-CN
 ```
 
 产物包括 `build/merged-binary.bin`（完整刷机镜像）、`build/xiaozhi.bin`
@@ -97,7 +132,7 @@ GitHub Release。
 
 ### 发布
 
-每次发布都从本分支 `main` 切出，并用 tag 固定。镜像和清单见
+每次发布都从本分支 `main` 切出，并用 tag 固定。最新镜像和清单见
 [Releases](https://github.com/yes999zc/xiaozhi-esp32/releases)。
 
 ### 致谢
