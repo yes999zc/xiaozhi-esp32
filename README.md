@@ -1,3 +1,13 @@
+> [!IMPORTANT]
+> **本仓库已停止更新并公开存档 / This repository is archived and no longer maintained.**
+>
+> 原 Desk Mate ESP32-S3 固件已从零重构为干净独立的 **ESP-IDF 6.1** 设备网关仓库，所有后续更新、预编译固件与文档均已迁移至 **Home Mate** 开源生态：
+> - **ESP32-S3 设备网关新仓**（一仓三板自适应：3.5" 纸墨屏全双工 S2S + 投屏 / 1.54" 方块屏 / 无屏通用）：**[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)**
+> - **Home Mate 核心大脑与控制台**：**[yes999zc/home-mate](https://github.com/yes999zc/home-mate)**
+> - **官方网站与全套指引**：**[https://mymate.homes](https://mymate.homes)**
+>
+> *This fork is archived for historical reference only. Active ESP32-S3 firmware development, prebuilt releases, and documentation have moved to **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** (paired with **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)**). Visit **[https://mymate.homes](https://mymate.homes)** for the latest quickstart guides.*
+
 # Desk Mate Firmware (Xiaozhi ESP32 Fork)
 
 [English](#english) | [中文](#中文)

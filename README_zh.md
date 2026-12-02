@@ -1,3 +1,11 @@
+> [!IMPORTANT]
+> **本仓库已停止更新并公开存档 / This repository is archived and no longer maintained.**
+>
+> 原 Desk Mate ESP32-S3 固件已重构并迁移至干净独立的 **ESP-IDF 6.1** 设备网关新仓，本仓库仅作历史归档保留，请移步：
+> - **ESP32-S3 设备网关新仓**：**[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)**
+> - **Home Mate 核心大脑与控制台**：**[yes999zc/home-mate](https://github.com/yes999zc/home-mate)**
+> - **官方网站与全套指引**：**[https://mymate.homes](https://mymate.homes)**
+
 # An MCP-based Chatbot
 
 （中文 | [English](README.md) | [日本語](README_ja.md)）
